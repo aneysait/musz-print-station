@@ -252,7 +252,7 @@ def plan_job_targets(job: dict[str, Any], out_dir: Path) -> list[dict[str, Any]]
 
     multi = len(files) > 1
     target_dir = out_dir / f"{code}_files" if multi else out_dir
-    used_names: set[str] = set()
+    used_names_fold: set[str] = set()
 
     for idx, item in enumerate(files):
         raw_name = sanitize_segment(str(item.get("file_name") or "model.stl"))
@@ -264,13 +264,13 @@ def plan_job_targets(job: dict[str, Any], out_dir: Path) -> list[dict[str, Any]]
             candidate = raw_name
         else:
             candidate = f"{code}_{raw_name}"
-        if candidate in used_names:
+        if candidate.casefold() in used_names_fold:
             stem, ext = os.path.splitext(candidate)
             dup = 2
-            while f"{stem}_{dup}{ext}" in used_names:
+            while f"{stem}_{dup}{ext}".casefold() in used_names_fold:
                 dup += 1
             candidate = f"{stem}_{dup}{ext}"
-        used_names.add(candidate)
+        used_names_fold.add(candidate.casefold())
 
         remote_path = str(item["file_path"])
         actual_size = int(item.get("actual_size") or 0)

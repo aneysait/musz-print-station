@@ -34,7 +34,15 @@ from db import DBError, PrintStationDB, utc_now_iso
 from preflight import MAX_PREVIEW_BYTES, inspect_3mf, inspect_dual_stl, inspect_multi_stl, inspect_stl
 
 PREFIX = os.environ.get("MUSZ_PREFIX", "/musz-print").rstrip("/") or "/musz-print"
-KNOWN_PREFIXES = ("/musz-print-demo", "/musz-print", "/machines")
+if not PREFIX.startswith("/"):
+    PREFIX = "/" + PREFIX
+KNOWN_PREFIXES = tuple(
+    sorted(
+        {PREFIX, "/musz-print-demo", "/musz-print", "/machines"},
+        key=len,
+        reverse=True,
+    )
+)
 COOKIE_NAME = "musz_admin"
 COOKIE_TTL_SECONDS = 86400  # 24 hours
 DIRECT_DOWNLOAD_TTL_SECONDS = 300  # 5 minutes
@@ -164,14 +172,35 @@ def write_secure_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _is_placeholder_secret(value: str) -> bool:
+    v = value.strip()
+    return not v or "REPLACE_WITH_" in v.upper()
+
+
+def _validate_loaded_config(cfg: dict[str, Any]) -> None:
+    for req in ("pin_salt", "pin_hash", "cookie_secret"):
+        if req not in cfg or not isinstance(cfg[req], str) or _is_placeholder_secret(cfg[req]):
+            raise ValueError(f"Config missing valid secret string for '{req}'.")
+    try:
+        salt_raw = bytes.fromhex(cfg["pin_salt"].strip())
+        hash_raw = bytes.fromhex(cfg["pin_hash"].strip())
+    except ValueError as exc:
+        raise ValueError("Config 'pin_salt' and 'pin_hash' must be valid hex strings.") from exc
+    if len(salt_raw) < 8 or len(hash_raw) < 16:
+        raise ValueError("Config 'pin_salt' or 'pin_hash' is too short.")
+    if len(cfg["cookie_secret"].strip()) < 16:
+        raise ValueError("Config 'cookie_secret' must be at least 16 characters.")
+    snap = cfg.get("snapshot_token")
+    if isinstance(snap, str) and snap.strip() and (_is_placeholder_secret(snap) or len(snap.strip()) < 16):
+        raise ValueError("Config 'snapshot_token' must be a valid non-placeholder token (>= 16 chars).")
+
+
 def load_or_create_config(config_path: Path) -> tuple[dict[str, Any], str | None]:
     """Load config JSON or create a fresh one with a random 6-digit PIN."""
     if config_path.is_file():
         with open(config_path, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
-        for req in ("pin_salt", "pin_hash", "cookie_secret"):
-            if req not in cfg or not isinstance(cfg[req], str):
-                raise ValueError(f"Config missing required string key '{req}'.")
+        _validate_loaded_config(cfg)
         cfg.setdefault("pin_iterations", PBKDF2_ITERATIONS)
         cfg.setdefault("secure_cookies", False)
         if not isinstance(cfg.get("snapshot_token"), str) or not cfg["snapshot_token"].strip():
@@ -479,9 +508,22 @@ def strip_path_prefix(path: str) -> tuple[str, str]:
     return "", path
 
 
+def _sanitize_json_value(val: Any) -> Any:
+    """Replace non-finite floats (NaN/Inf) with None so JSON stays browser-valid."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
 def serialize_json_for_html_script(payload: dict[str, Any]) -> str:
     """Serialize JSON safely for embedding inside <script type="application/json">."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(_sanitize_json_value(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -549,7 +591,7 @@ class PrintStationHTTPServer(ThreadingHTTPServer):
         self.proxy_keys = tuple(
             key.strip().encode()
             for key in os.environ.get("MUSZ_PRINT_PROXY_KEY", "").split(",")
-            if key.strip()
+            if key.strip() and not _is_placeholder_secret(key)
         )
         if not self.proxy_keys:
             LOG.warning("proxy key missing")
@@ -652,7 +694,10 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         return False
 
     def log_message(self, format: str, *args: Any) -> None:
-        LOG.info("%s - %s", self._client_ip(), format % args)
+        msg = format % args
+        msg = re.sub(r"(/dl/)[A-Za-z0-9_-]+\.[0-9a-f]{64}(/)", r"\1[redacted]\2", msg)
+        msg = re.sub(r"(\?[^\s\"]+)", "?[redacted]", msg)
+        LOG.info("%s - %s", self._client_ip(), msg)
 
     # ------------------------------------------------------------------
     # Request utilities
@@ -744,7 +789,7 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         extra_headers: list[tuple[str, str]] | None = None,
         head_only: bool = False,
     ) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(_sanitize_json_value(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         headers: list[tuple[str, str]] = []
         if extra_headers:
             headers.extend(extra_headers)

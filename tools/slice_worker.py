@@ -3574,7 +3574,7 @@ class SliceWorker:
 
         with tempfile.TemporaryDirectory(prefix=f"musz_slice_{job_id}_") as tmp_str:
             work_dir = Path(tmp_str)
-            in_path = work_dir / in_name
+            in_path = work_dir / f"part1_{in_name}"
             in_path2: Path | None = None
             extra_in_paths: list[Path] = []
             input_copies_list: list[int] = [primary_copies]

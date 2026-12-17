@@ -1,0 +1,8 @@
+{
+  "client_id": "REPLACE_WITH_FORMLABS_CLIENT_ID",
+  "client_secret": "REPLACE_WITH_FORMLABS_CLIENT_SECRET",
+  "serial_map": {
+    "FormStudio1-ExampleRuby": "04-ruby",
+    "FormStudio1-ExampleQuartz": "05-quartz"
+  }
+}

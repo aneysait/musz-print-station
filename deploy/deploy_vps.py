@@ -48,7 +48,6 @@ DEPLOY_ITEMS = (
     "tools/bark_queue.py",
     "CONTRACT.md",
     "static",
-    "tests",
 )
 
 EXCLUDE_NAMES = frozenset({
@@ -114,9 +113,19 @@ def read_proxy_key() -> str:
 
 
 def build_config_from_local_pin() -> dict[str, object]:
-    pin = PIN_LOCAL_FILE.read_text(encoding="utf-8").strip()
+    env_pin = os.environ.get("MUSZ_ADMIN_PIN", "").strip()
+    if env_pin:
+        pin = env_pin
+    elif PIN_LOCAL_FILE.is_file():
+        pin = PIN_LOCAL_FILE.read_text(encoding="utf-8").strip()
+    else:
+        pin = f"{secrets.randbelow(900000) + 100000:06d}"
+        fd = os.open(str(PIN_LOCAL_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(pin + "\n")
+        print(f"      Generated new 6-digit Admin PIN and saved to {PIN_LOCAL_FILE} (mode 0600).")
     if not pin.isdigit() or len(pin) != 6:
-        raise RuntimeError(f"Unexpected PIN format in {PIN_LOCAL_FILE}")
+        raise RuntimeError(f"Admin PIN must be 6 digits (from MUSZ_ADMIN_PIN or {PIN_LOCAL_FILE}).")
     salt_hex = secrets.token_hex(16)
     pin_hash = hashlib.pbkdf2_hmac(
         "sha256",
@@ -129,6 +138,7 @@ def build_config_from_local_pin() -> dict[str, object]:
         "pin_hash": pin_hash,
         "pin_iterations": PBKDF2_ITERATIONS,
         "cookie_secret": secrets.token_hex(32),
+        "snapshot_token": secrets.token_hex(24),
         "secure_cookies": True,
     }
 

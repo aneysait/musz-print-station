@@ -24,14 +24,14 @@ class SyncPrintJobsTests(unittest.TestCase):
 
     def test_plan_single_file_and_copies_and_multi_file(self) -> None:
         single = {
-            "id": 95,
-            "code": "SZ-095",
+            "id": 1,
+            "code": "SZ-001",
             "upload_digest": "abc123",
             "files": [
                 {
                     "role": "primary",
-                    "file_name": "Portable Monitor Stand.stl",
-                    "file_path": "/uploads/1_stand.stl",
+                    "file_name": "Sensor Bracket.stl",
+                    "file_path": "/uploads/1_bracket.stl",
                     "actual_size": 1000,
                     "copies": 1,
                 }
@@ -40,8 +40,22 @@ class SyncPrintJobsTests(unittest.TestCase):
         }
         plans = spj.plan_job_targets(single, self.out_dir)
         self.assertEqual(len(plans), 1)
-        self.assertEqual(plans[0]["dest_path"], self.out_dir / "SZ-095_Portable_Monitor_Stand.stl")
+        self.assertEqual(plans[0]["dest_path"], self.out_dir / "SZ-001_Sensor_Bracket.stl")
         self.assertEqual(plans[0]["digest"], "abc123")
+
+        # Case-insensitive macOS collision guard (Part.stl vs part.stl)
+        case_multi = {
+            "id": 2,
+            "code": "SZ-002",
+            "upload_digest": "case123",
+            "files": [
+                {"role": "primary", "file_name": "Part.stl", "file_path": "/uploads/a.stl", "actual_size": 100, "copies": 1},
+                {"role": "extra", "file_name": "part.stl", "file_path": "/uploads/b.stl", "actual_size": 120, "copies": 1},
+            ],
+            "sliced": None,
+        }
+        cplans = spj.plan_job_targets(case_multi, self.out_dir)
+        self.assertEqual(len({p["dest_path"].name.casefold() for p in cplans}), 2)
 
         multi = {
             "id": 90,

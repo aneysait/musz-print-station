@@ -7,6 +7,7 @@ import argparse
 import base64
 import html
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,12 @@ import qrcode.image.svg
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BRAND_DIR = PROJECT_ROOT / "static" / "brand"
 THUMBS_DIR = Path(__file__).resolve().parent / "hardware_thumbs"
-CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+CHROME_BIN = Path(
+    os.environ.get("MUSZ_CHROME_BIN")
+    or shutil.which("google-chrome")
+    or shutil.which("chromium")
+    or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+)
 DEFAULT_PREVIEW_DIR: Path | None = None
 
 
@@ -563,7 +569,7 @@ def build_poster_html(url: str, code: str) -> str:
           <div class="code-box">
             <div class="code-label">Sign in with Mu Pass or staff access</div>
             <div class="code-label-zh">使用 Mu 通行证或工作人员账号登录</div>
-            <div class="code-digits">UPLOAD .3MF / .STL</div>
+            <div class="code-digits">UPLOAD .STL</div>
           </div>
 
           <div class="steps-card">
@@ -571,15 +577,15 @@ def build_poster_html(url: str, code: str) -> str:
             <div class="step-row">
               <div class="step-num">01</div>
               <div>
-                <div class="step-en">Choose your printer and check its queue</div>
-                <div class="step-zh">选择打印机并查看队列</div>
+                <div class="step-en">Choose your filament color or resin and check the queue</div>
+                <div class="step-zh">选择耗材颜色或树脂并查看实时队列</div>
               </div>
             </div>
             <div class="step-row">
               <div class="step-num">02</div>
               <div>
-                <div class="step-en">Upload sliced .3mf (FDM) or .stl (SLA)</div>
-                <div class="step-zh">上传切片好的 .3mf 或光固化 .stl 模型文件</div>
+                <div class="step-en">Upload 1-10 .stl files (FDM or SLA) and verify the 3D preview</div>
+                <div class="step-zh">上传 1-10 个 .stl 模型文件并确认 3D 预览与时长</div>
               </div>
             </div>
             <div class="step-row">

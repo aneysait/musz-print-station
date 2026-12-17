@@ -699,7 +699,9 @@ def check_readiness(
     for pid, cfg in printers.items():
         proto = cfg.get("protocol", "auto")
         if proto == "url":
-            LOG.info("  %s: protocol=url target=%s", pid, cfg["snapshot_url"])
+            parsed_u = urllib.parse.urlsplit(str(cfg["snapshot_url"]))
+            safe_target = f"{parsed_u.scheme}://{parsed_u.hostname or '?'}{f':{parsed_u.port}' if parsed_u.port else ''}{parsed_u.path}"
+            LOG.info("  %s: protocol=url target=%s", pid, safe_target)
             continue
         ip = cfg["ip"]
         serial = cfg.get("serial", "")
@@ -814,7 +816,12 @@ def run_once(
             )
             return True
         except (subprocess.TimeoutExpired, urllib.error.URLError, Exception) as exc:
-            target = cfg.get("snapshot_url") or cfg.get("ip") or "?"
+            raw_url = str(cfg.get("snapshot_url") or "")
+            if raw_url:
+                parsed_u = urllib.parse.urlsplit(raw_url)
+                target = f"{parsed_u.scheme}://{parsed_u.hostname or '?'}{f':{parsed_u.port}' if parsed_u.port else ''}{parsed_u.path}"
+            else:
+                target = cfg.get("ip") or "?"
             LOG.warning("Failed %s (%s): %s", pid, target, _redact_secret(str(exc), cfg.get("access_code", "")))
             return False
 

@@ -288,6 +288,14 @@ class TestCameraSnapshotPusher(unittest.TestCase):
         self.assertIsNone(pcs.resolve_sslip_direct_ip("999-1-1-1.sslip.io"))
         self.assertIsNone(pcs.resolve_sslip_direct_ip("print.example.com"))
 
+    def test_published_example_camera_config_loads(self) -> None:
+        example_cfg = Path(__file__).resolve().parent.parent / "examples" / "camera_printers.example.json"
+        parsed = pcs.load_printers_config(example_cfg)
+        self.assertIn("01-amber", parsed)
+        self.assertIn("04-ruby", parsed)
+        self.assertEqual(parsed["04-ruby"]["protocol"], "url")
+        self.assertTrue(parsed["04-ruby"]["snapshot_url"].startswith("http://"))
+
     def test_keepalive_snapshot_client_posts_multiple_frames(self) -> None:
         with tempfile.TemporaryDirectory(prefix="musz_ka_test_") as tmp_str:
             tmp = Path(tmp_str)

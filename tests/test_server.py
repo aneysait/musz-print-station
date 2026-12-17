@@ -1536,7 +1536,7 @@ class PrintStationServerTests(unittest.TestCase):
 
     def test_bambu_preview_survives_empty_subtask_id_and_recovers_by_name(self) -> None:
         db_path = self.httpd.db.db_path
-        job_name = "SZ-067_aLine_v02_Facade.stl + SZ-065_korvo1-case-v2-lid.stl"
+        job_name = "SZ-067_fixture_housing_v2.stl + SZ-065_fixture_lid_v2.stl"
         device = "fixture-cobalt"
         cache = {}
         cover_url = "https://cdn.bambulab.com/cobalt-plate.png"
@@ -1545,28 +1545,28 @@ class PrintStationServerTests(unittest.TestCase):
 
         # Case 1: printer starts with a valid subtask_id, then later FINISH/pushall sends subtask_id=""
         _apply_telemetry_to_db(db_path, "02-cobalt", {
-            "gcode_state": "RUNNING", "subtask_name": job_name, "subtask_id": "301238010",
+            "gcode_state": "RUNNING", "subtask_name": job_name, "subtask_id": "900001001",
             "layer_num": 10, "total_layer_num": 25, "mc_percent": 40,
         }, cache)
         history = {"hits": [{
-            "id": 301238010, "deviceId": device, "title": job_name,
-            "cover": cover_url, "weight": 26.64, "useAms": False,
+            "id": 900001001, "deviceId": device, "title": job_name,
+            "cover": cover_url, "weight": 24.5, "useAms": False,
             "amsDetailMapping": [{"ams": 254, "sourceColor": "FFFFFFFF", "targetColor": "00000000"}],
         }]}
         with patch("bambu_cloud._http_json", return_value=history), patch(
             "bambu_cloud._download_cloud_cover", return_value=("image/png", cover)
         ):
-            self.assertTrue(_refresh_cloud_preview(db_path, cfg, "02-cobalt", device, "301238010"))
+            self.assertTrue(_refresh_cloud_preview(db_path, cfg, "02-cobalt", device, "900001001"))
 
         _apply_telemetry_to_db(db_path, "02-cobalt", {
             "gcode_state": "FINISH", "subtask_name": job_name, "subtask_id": "",
             "layer_num": 25, "total_layer_num": 25, "mc_percent": 100,
         }, cache)
         cobalt = next(p for p in self.httpd.db.get_public_state()["printers"] if p["id"] == "02-cobalt")
-        self.assertEqual(cobalt["telemetry"]["subtask_id"], "301238010")
+        self.assertEqual(cobalt["telemetry"]["subtask_id"], "900001001")
         # Transparent 00000000 targetColor must not produce a fake Black color swatch
         self.assertEqual(cobalt["print_preview"], {
-            "task_id": "301238010", "weight_g": 26.64, "filament_colors": [],
+            "task_id": "900001001", "weight_g": 24.5, "filament_colors": [],
         })
 
         # Cold state_cache (service restart) still keeps subtask_id when FINISH repeats with subtask_id=""
@@ -1575,7 +1575,7 @@ class PrintStationServerTests(unittest.TestCase):
             "layer_num": 25, "total_layer_num": 25, "mc_percent": 100,
         }, {})
         cobalt = next(p for p in self.httpd.db.get_public_state()["printers"] if p["id"] == "02-cobalt")
-        self.assertEqual(cobalt["telemetry"]["subtask_id"], "301238010")
+        self.assertEqual(cobalt["telemetry"]["subtask_id"], "900001001")
         self.assertIsNotNone(cobalt["print_preview"])
 
         # Case 2: DB already lost subtask_id (subtask_id=""); fallback resolves by subtask_name
@@ -1593,9 +1593,9 @@ class PrintStationServerTests(unittest.TestCase):
         ):
             self.assertTrue(_refresh_cloud_preview(db_path, cfg, "02-cobalt", device, "", job_name))
         cobalt = next(p for p in self.httpd.db.get_public_state()["printers"] if p["id"] == "02-cobalt")
-        self.assertEqual(cobalt["telemetry"]["subtask_id"], "301238010")
+        self.assertEqual(cobalt["telemetry"]["subtask_id"], "900001001")
         self.assertEqual(cobalt["print_preview"], {
-            "task_id": "301238010", "weight_g": 26.64, "filament_colors": [],
+            "task_id": "900001001", "weight_g": 24.5, "filament_colors": [],
         })
 
     def test_camera_snapshot_upload_and_public_fetch(self) -> None:
@@ -2035,6 +2035,33 @@ class PrintStationServerTests(unittest.TestCase):
         # Verify saved sliced file & preview PNG have mode 0600 on disk
         for fpath in (self.data_dir / "uploads").iterdir():
             self.assertEqual(stat.S_IMODE(os.stat(fpath).st_mode), 0o600)
+
+    def test_security_and_preflight_guards_from_audit(self) -> None:
+        import preflight as pf_mod
+        import server as srv
+
+        # 1. Published placeholder config must be rejected at startup
+        example_cfg = Path(__file__).resolve().parent.parent / "examples" / "config.example.json"
+        with self.assertRaises(ValueError):
+            srv.load_or_create_config(example_cfg)
+
+        # 2. Non-finite 3MF weights are ignored and multi-filament weights sum cleanly
+        xml = (
+            b"<config><plate>"
+            b'<metadata key="prediction" value="1800"/>'
+            b'<metadata key="weight" value="NaN"/>'
+            b'<filament type="PLA" color="#00AE42" used_g="1.2"/>'
+            b'<filament type="PLA" color="#FFFFFF" used_g="5.4"/>'
+            b'<filament type="PLA" color="#000000" used_g="inf"/>'
+            b"</plate></config>"
+        )
+        parsed = pf_mod._parse_slice_info_xml(xml)
+        self.assertEqual(parsed["weight_g"], 6.6)
+        self.assertEqual(parsed["est_minutes"], 30)
+
+        # 3. HTML script serializer never emits bare NaN/Infinity
+        safe_html_json = srv.serialize_json_for_html_script({"bad": float("nan"), "inf": float("inf"), "ok": 1.5})
+        self.assertEqual(json.loads(safe_html_json), {"bad": None, "inf": None, "ok": 1.5})
 
 
 if __name__ == "__main__":

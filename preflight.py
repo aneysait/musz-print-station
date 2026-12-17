@@ -43,8 +43,11 @@ def _safe_int(value: str | None) -> int | None:
     if value is None:
         return None
     try:
-        return int(round(float(value.strip())))
-    except (ValueError, TypeError):
+        parsed = float(value.strip())
+        if not math.isfinite(parsed):
+            return None
+        return int(round(parsed))
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -52,8 +55,11 @@ def _safe_float(value: str | None) -> float | None:
     if value is None:
         return None
     try:
-        return round(float(value.strip()), 1)
-    except (ValueError, TypeError):
+        parsed = float(value.strip())
+        if not math.isfinite(parsed):
+            return None
+        return round(parsed, 1)
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -68,6 +74,7 @@ def _parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
 
     for plate in root.findall(".//plate"):
         plate_count += 1
+        plate_weight_g: float | None = None
         for meta in plate.findall("metadata"):
             key = (meta.attrib.get("key") or "").strip()
             val = (meta.attrib.get("value") or "").strip()
@@ -78,7 +85,7 @@ def _parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
             elif key == "weight":
                 w = _safe_float(val)
                 if w is not None and w > 0:
-                    weight_g = round((weight_g or 0.0) + w, 1)
+                    plate_weight_g = round((plate_weight_g or 0.0) + w, 1)
             elif key in ("total_layer_number", "layer_count", "layers"):
                 lc = _safe_int(val)
                 if lc is not None and lc > 0:
@@ -86,18 +93,23 @@ def _parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
             elif key in ("printer_model_id", "printer_settings_id") and val and not printer_model:
                 printer_model = val
 
+        filament_weight_sum = 0.0
         for fil in plate.findall("filament"):
             ftype = (fil.attrib.get("type") or "").strip()
             fcolor = (fil.attrib.get("color") or "").strip()
             used_g = _safe_float(fil.attrib.get("used_g"))
+            if used_g is not None and used_g > 0:
+                filament_weight_sum = round(filament_weight_sum + used_g, 1)
             if ftype:
                 filaments.append({
                     "type": ftype,
                     "color": fcolor,
                     "used_g": f"{used_g}" if used_g is not None else "",
                 })
-                if weight_g is None and used_g is not None:
-                    weight_g = round((weight_g or 0.0) + used_g, 1)
+        if plate_weight_g is not None:
+            weight_g = round((weight_g or 0.0) + plate_weight_g, 1)
+        elif filament_weight_sum > 0:
+            weight_g = round((weight_g or 0.0) + filament_weight_sum, 1)
 
     est_minutes = max(1, (est_seconds + 59) // 60) if est_seconds else None
     unique_types = []

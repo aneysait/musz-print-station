@@ -1,0 +1,25 @@
+[Unit]
+Description=mushenzhen Formlabs Form Studio 1 Read-Only Telemetry Sync
+After=network-online.target musz-print-queue.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=musz
+Group=musz
+WorkingDirectory=/home/musz/musz_print_station
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B /home/musz/musz_print_station/formlabs_cloud.py --config /home/musz/.config/musz-print-station/formlabs_cloud.json --db /home/musz/musz_print_station/data/print_queue.sqlite3 sync --interval 60
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/musz/musz_print_station/data
+LimitNOFILE=256
+TasksMax=32
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -258,7 +258,7 @@ class TestAuthAndConfigHandling(unittest.TestCase):
                 return_value={"loginType": "verifyCode", "tfaKey": "super-secret-tfa"},
             ):
                 with self.assertRaises(RuntimeError) as cm:
-                    bambu_cloud.cmd_password_login("ops@mushenzhen.org", "super-secret-pw", "cn", cfg_path)
+                    bambu_cloud.cmd_password_login("ops@example.com", "super-secret-pw", "cn", cfg_path)
             msg = str(cm.exception)
             self.assertIn("send-code", msg)
             self.assertNotIn("super-secret-pw", msg)
@@ -271,7 +271,7 @@ class TestAuthAndConfigHandling(unittest.TestCase):
 
             def fake_http(url: str, **kwargs):
                 if url.endswith("/v1/user-service/user/login"):
-                    self.assertEqual(kwargs["body"]["account"], "ops@mushenzhen.org")
+                    self.assertEqual(kwargs["body"]["account"], "ops@example.com")
                     self.assertEqual(kwargs["body"]["password"], "my-secret-pw")
                     return {"accessToken": tok}
                 if url.endswith("/v1/iot-service/api/user/bind"):
@@ -283,7 +283,7 @@ class TestAuthAndConfigHandling(unittest.TestCase):
                 mock.patch("bambu_cloud._http_json", side_effect=fake_http),
                 contextlib.redirect_stdout(buf),
             ):
-                bambu_cloud.cmd_password_login("ops@mushenzhen.org", "my-secret-pw", "cn", cfg_path)
+                bambu_cloud.cmd_password_login("ops@example.com", "my-secret-pw", "cn", cfg_path)
 
             out = buf.getvalue()
             self.assertNotIn("my-secret-pw", out)

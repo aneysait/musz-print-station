@@ -1,0 +1,31 @@
+[Unit]
+Description=mushenzhen 3D Print & Formlabs Resin Station
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=musz
+Group=musz
+WorkingDirectory=/home/musz/musz_print_station
+Environment=MUSZ_HOST=127.0.0.1
+Environment=MUSZ_PORT=5059
+Environment=MUSZ_DATA_DIR=/home/musz/musz_print_station/data
+Environment=MUSZ_STATIC_DIR=/home/musz/musz_print_station/static
+Environment=MUSZ_CONFIG=/home/musz/.config/musz-print-station/config.json
+EnvironmentFile=/home/musz/.config/musz-print-station/mu-proxy.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /home/musz/musz_print_station/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/musz/musz_print_station/data
+LimitNOFILE=1024
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

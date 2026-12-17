@@ -1,179 +1,90 @@
 # mushenzhen 3D Print & Formlabs Resin Station — Shared Contract
 
-Default Subpath Prefix: `/musz-print` (also works at root `/` for localhost or standalone domains)
+Default Subpath Prefix: `/musz-print` (configurable via `MUSZ_PREFIX`; root `/` also works for localhost and standalone domains)
 Loopback Bind: `127.0.0.1:5059`
-Python Runtime: Python 3.10+ stdlib ONLY (`server.py`, `db.py`, `preflight.py`, `bambu_cloud.py`, `formlabs_cloud.py` require zero third-party pip packages).
+Python Runtime: Python 3.10+ stdlib ONLY (`server.py`, `db.py`, `preflight.py`, `bambu_cloud.py`, `formlabs_cloud.py` require zero third-party `pip` packages).
 
-## 1. Path Prefix Compatibility (CRITICAL)
-The server MUST accept every route BOTH with prefix `/musz-print` AND without prefix `/` (for Cloudflare Tunnel and localhost).
-Examples:
-- `GET /` and `GET /musz-print` and `GET /musz-print/` -> serves `static/index.html`
-- `GET /admin` and `GET /musz-print/admin` and `GET /musz-print/admin/` -> serves `static/admin.html`
-- `GET /static/<path>` and `GET /musz-print/static/<path>` -> serves files from `static/` with `Cache-Control: public, max-age=3600` (fonts/SVGs `max-age=86400`), preventing path traversal.
+## 1. Path Prefix Compatibility
+
+The server accepts every route with the configured prefix (`/musz-print` or custom `MUSZ_PREFIX`) and without prefix (`/`):
+- `GET /`, `GET /musz-print`, `GET /musz-print/` -> serves `static/index.html` (`Cache-Control: private, no-store`, `Vary: Cookie`)
+- `GET /admin`, `GET /musz-print/admin`, `GET /musz-print/admin/` -> serves `static/admin.html` (`Cache-Control: private, no-store`)
+- `GET /static/<path>` and `GET /musz-print/static/<path>` -> serves files from `static/` with `Cache-Control: public, max-age=3600` (fonts/SVGs `max-age=86400`), rejecting path traversal.
 - `GET /api/state` and `GET /musz-print/api/state` -> JSON state payload.
 
-Client JS MUST compute base path cleanly:
-```js
-const BASE = window.location.pathname.startsWith('/musz-print') ? '/musz-print' : '';
-```
-All fetch calls use `${BASE}/api/...` and all static asset URLs in HTML use relative `./static/...` or are rewritten cleanly so BOTH `/musz-print/` and `/` work (NOTE: if browser hits `/musz-print` without trailing slash, server MUST `301/302` redirect `/musz-print` -> `/musz-print/` OR serve HTML with relative links prefixed properly! Best practice: redirect exact `/musz-print` (no trailing slash) -> `/musz-print/` with `307`, AND redirect `/musz-print/admin` -> `/musz-print/admin/` or resolve assets via JS/server injection. Even cleaner: server serves `index.html` and `admin.html` replacing `__BASE__` placeholder with `'/musz-print'` if request path starts with `/musz-print`, else `''`! That guarantees zero broken relative paths whether trailing slash is present or not!).
+HTML templates replace `__BASE__` dynamically with the matched prefix (`'/musz-print'` or `''`) so relative assets work with or without trailing slashes.
 
-## 2. Data Model & Enums
+## 2. Proxy Gate & Authentication
+
+- Every request (except signed `/dl/<token>/<filename>` downloads when `direct_download_base` is set) requires `X-Mu-Machines-Key` matching `MUSZ_PRINT_PROXY_KEY` (supports comma-separated keys for rotation) in constant time (`hmac.compare_digest`). Missing or invalid keys fail closed with empty HTTP `404` and `Cache-Control: no-store`.
+- Operator endpoints require the `HttpOnly; SameSite=Lax` HMAC-SHA256 `musz_admin` cookie minted via `POST /api/admin/login` (PBKDF2-SHA256 PIN verification, 200,000 iterations, rate-limited).
+- Placeholder secrets (`REPLACE_WITH_...`) in `config.json` or `MUSZ_PRINT_PROXY_KEY` are rejected at startup.
+
+## 3. Data Model & Enums
 
 ### Printer (`printers` table)
-```json
-{
-  "id": "fdm-1",
-  "name": "FDM-01",
-  "model": "FDM Printer #1",
-  "track": "fdm",
-  "status": "free",
-  "material": "PLA Black",
-  "active_job_id": null,
-  "active_batch_id": null,
-  "active_maker": null,
-  "started_at": null,
-  "ends_at": null,
-  "notes": "",
-  "sort_order": 1
-}
-```
 - `track`: `"fdm"` | `"sla"`
 - `status`: `"free"` | `"printing"` | `"done_clear_bed"` | `"washing"` | `"curing"` | `"maintenance"`
-- Default seeded printers (when DB is empty):
-  1. `fdm-1`: `FDM-01`, model `FDM Printer #1`, track `fdm`, status `free`, material `PLA Black`
-  2. `fdm-2`: `FDM-02`, model `FDM Printer #2`, track `fdm`, status `free`, material `PLA White`
-  3. `formlabs-1`: `Formlabs SLA-01`, model `Formlabs SLA`, track `sla`, status `free`, material `Grey V5`
+- Default Mineral Series fleet (5 printers):
+  1. `01-amber`: `01 · AMBER`, Bambu Lab X2D (`fdm`)
+  2. `02-cobalt`: `02 · COBALT`, Bambu Lab X2D (`fdm`)
+  3. `03-jade`: `03 · JADE`, Bambu Lab X2D (`fdm`)
+  4. `04-ruby`: `04 · RUBY`, Formlabs Form Studio 1 (`sla`)
+  5. `05-quartz`: `05 · QUARTZ`, Formlabs Form Studio 1 (`sla`)
 
 ### Job (`jobs` table)
-```json
-{
-  "id": 14,
-  "code": "SZ-014",
-  "track": "sla",
-  "maker_name": "Alex Chen",
-  "contact": "@alex_maker",
-  "part_name": "Sensor Mount v3",
-  "material": "Grey V5",
-  "time_bucket": "1-3h",
-  "est_minutes": 120,
-  "preferred_printer_id": "formlabs-1",
-  "delivery_mode": "upload",
-  "file_name": "sensor_mount_v3.stl",
-  "file_size": 4404019,
-  "has_file": true,
-  "status": "queued",
-  "printer_id": null,
-  "batch_id": null,
-  "notes": "",
-  "created_at": "2026-11-28T12:15:00Z",
-  "updated_at": "2026-11-28T12:15:00Z",
-  "started_at": null,
-  "ends_at": null,
-  "completed_at": null
-}
-```
 - `track`: `"fdm"` | `"sla"`
 - `time_bucket`: `"<1h"` | `"1-3h"` | `"3-6h"` | `"overnight"`
 - `delivery_mode`: `"upload"` | `"usb"`
-- `status`:
-  - `"queued"`
-  - `"printing"`
-  - `"washing"` (SLA)
-  - `"curing"` (SLA)
-  - `"ready"` (Ready for Pickup!)
-  - `"picked_up"` (Archived done)
-  - `"failed"`
-  - `"cancelled"`
-- Note: Public `/api/state` MUST NEVER expose `cancel_token` or raw disk `file_path`! Only `POST /api/jobs` returns `{ "job": {...}, "cancel_token": "..." }` once to the submitter so the browser saves it in `localStorage`.
+- `color_mode`: `"single"` | `"layer_swap"` | `"two_part"`
+- `status`: `"queued"` | `"assigned"` | `"printing"` | `"washing"` | `"curing"` | `"ready"` | `"picked_up"` | `"failed"` | `"cancelled"`
+- Visibility & triage flags:
+  - `public_hidden` (`0` | `1`): hides job, preview, and active printer telemetry/snapshots from unauthenticated visitors while remaining visible to signed-in admins.
+  - `non_hardware` (`0` | `1`): routes queued non-hardware items out of the primary FDM/SLA queues into the public Set-Aside section and collapsible Admin triage pools.
+- Public `/api/state` never exposes `cancel_token` or raw disk `file_path`.
 
-### Batch (`batches` table — for Formlabs SLA plate batching)
-```json
-{
-  "id": 5,
-  "code": "BATCH-05",
-  "printer_id": "formlabs-1",
-  "resin": "Grey V5",
-  "status": "printing",
-  "job_ids": [14, 16, 19],
-  "job_codes": ["SZ-014", "SZ-016", "SZ-019"],
-  "started_at": "2026-11-28T12:30:00Z",
-  "ends_at": "2026-11-28T16:45:00Z",
-  "created_at": "2026-11-28T12:30:00Z"
-}
-```
-- `status`: `"printing"` | `"washing"` | `"curing"` | `"ready"` | `"completed"` | `"failed"`
-
-### Issue / Failure Flag (`issues` table)
-```json
-{
-  "id": 1,
-  "printer_id": "fdm-1",
-  "job_code": "SZ-012",
-  "reporter": "Maya",
-  "reason": "Spaghetti / detached from bed",
-  "resolved": false,
-  "created_at": "2026-11-28T12:20:00Z"
-}
-```
+### Batch (`batches` table — Formlabs SLA plate batching)
+- `status`: `"assigned"` | `"printing"` | `"washing"` | `"curing"` | `"ready"` | `"completed"` | `"failed"`
 
 ### Station Settings (`settings` table)
 ```json
 {
   "intake_open": true,
-  "require_station_code": true,
+  "require_station_code": false,
   "station_code": "4829",
   "announcement": "",
   "daytime_cap_hours": 3
 }
 ```
-- Public `/api/state` includes `settings.intake_open`, `settings.require_station_code`, `settings.announcement`, `settings.daytime_cap_hours`, `server_time` (ISO UTC), and `resins` preset list `["Grey V5", "Tough 2000", "Clear", "Draft", "Any"]` + `filaments` preset list `["PLA Any", "PLA Black", "PLA White", "PETG", "TPU"]`.
-- Public `/api/state` MUST NOT leak `station_code`! Only authenticated `/api/admin/state` returns `station_code`.
+- Public `/api/state` omits `station_code`; only authenticated `/api/admin/state` returns it.
+- When `intake_open` is `false`, `POST /api/jobs`, `POST /api/jobs/upload-part`, and `POST /api/jobs/finish-upload` reject with HTTP `403` before reading upload bodies.
 
-## 3. REST API Endpoints
+## 4. REST API Endpoints
 
 ### Public Endpoints
 - `GET /api/health` -> `200 {"ok": true, "service": "musz-print-station", "time": "..."}`
-- `GET /api/state` -> `200 { "server_time": "...", "settings": {...}, "printers": [...], "jobs": { "active": [...], "queued_fdm": [...], "queued_sla": [...], "ready": [...] }, "batches": [...], "open_issues": [...], "presets": { "resins": [...], "filaments": [...] } }`
-- `POST /api/jobs` (JSON body OR `multipart/form-data` with optional `file` field ≤ 30 MB, allowed extensions `.stl`, `.3mf`, `.obj`, `.form`, `.gcode`, `.zip`):
-  - Fields: `track`, `maker_name`, `contact`, `part_name`, `material`, `time_bucket`, `preferred_printer_id` (optional), `delivery_mode` (`"upload"` | `"usb"`), `notes` (optional), `station_code` (required when `require_station_code` is true), `resin_rules_ok` (must be true when `track == "sla"`).
-  - Rate limit: max 6 submissions per IP per 10 minutes (`429`).
-  - Returns `201 { "job": {...}, "cancel_token": "..." }`.
-- `POST /api/jobs/<id>/cancel` — JSON `{ "cancel_token": "..." }` -> cancels only if status is `"queued"` -> `200 { "job": {...} }`.
-- `POST /api/issues` — JSON `{ "printer_id": "...", "reporter": "...", "reason": "...", "station_code": "..." }` -> creates an issue flag (`201 { "issue": {...} }`).
+- `GET /api/state` -> live fleet, queues (`active`, `queued_fdm`, `queued_sla`, `non_hardware`, `ready`), batches, open issues, and presets.
+- `POST /api/jobs` -> direct multipart or JSON job submission (up to 10 `.stl` files / 30 MB combined, up to 20 copies, optional dual-color `layer_swap` or `two_part`). Rate-limited (6/10 min per IP).
+- `POST /api/jobs/upload-part` & `POST /api/jobs/finish-upload` -> resumable chunked upload workflow.
+- `GET /api/jobs/<id>/preview` & `GET /api/jobs/<id>/preview.stl` -> 2D PNG and decimated 3D STL previews (`404` when `public_hidden = 1` without admin cookie).
+- `GET /api/printers/<id>/snapshot` & `GET /api/printers/<id>/print-preview/<task_id>` -> cached camera stills (`ETag` / `304`) and cloud plate renders.
+- `POST /api/jobs/<id>/cancel` -> cancel queued job with submitter `cancel_token`.
+- `POST /api/issues` -> report printer issue.
 
-### Admin Auth Endpoints
-- `POST /api/admin/login` — JSON `{ "pin": "..." }` -> verifies salted PBKDF2-SHA256 hash from config, sets `HttpOnly; SameSite=Lax; Path=/` HMAC-signed cookie `musz_admin` (24h expiry), returns `200 { "ok": true }`. Rate-limited (10 failed attempts / 10 min -> 429).
-- `POST /api/admin/logout` -> clears cookie -> `200 { "ok": true }`.
-- `GET /api/admin/state` -> requires admin cookie (`401` if missing/invalid). Returns full state INCLUDING `station_code`, recent `picked_up`/`failed` history (last 30), and all unresolved `issues`.
+### Admin & Worker Endpoints
+- `POST /api/admin/login` / `POST /api/admin/logout` / `GET /api/admin/state`
+- `GET /api/admin/history?status=&track=&sort=&q=` -> full searchable archive (`picked_up`, `cancelled`, `failed`).
+- `POST /api/admin/jobs/<id>/start`, `POST /api/admin/jobs/<id>/status`, `PATCH /api/admin/jobs/<id>` (`public_hidden`, `non_hardware`).
+- `GET /api/admin/jobs/<id>/file`, `/file2`, `/files/<idx>`, `/files.zip`, `/sliced` -> downloads (302 to 5-min HMAC-signed gzipped `/dl/<token>/<filename>` when `direct_download_base` is configured; `?direct=0` forces direct streaming).
+- `POST /api/admin/batches`, `POST /api/admin/batches/<id>/stage`, `GET /api/admin/batches/zip`, `GET /api/admin/batches/<id>/zip`.
+- `POST /api/admin/printers`, `PATCH /api/admin/printers/<id>` (`confirm_plate_clear`, `extend_minutes`, `material`, `status`, `notes`), `DELETE /api/admin/printers/<id>`.
+- `PATCH /api/admin/settings`, `POST /api/admin/issues/<id>/resolve`.
+- `POST /api/admin/printers/<id>/snapshot` -> authenticated (`X-Snapshot-Token`) camera still upload.
+- `GET /api/admin/slicer/pending`, `GET /api/admin/slicer/jobs/<id>/file`, `/file2`, `/files/<idx>`, `POST /api/admin/slicer/jobs/<id>/result` -> headless slicer worker API (`X-Snapshot-Token`).
 
-### Admin Action Endpoints (all require valid `musz_admin` cookie)
-- `POST /api/admin/jobs/<id>/start` accepts `printer_id` and `est_minutes`. Confirm that the Bambu build plate is clear before assignment. A Bambu FDM job reports `assigned` until the printer reports that the matching job has started. Keep the ticket code at the start of the Bambu Studio job name. `started_at` and `ends_at` stay empty during assignment. Other printers use manual status tracking.
-- `GET /api/admin/jobs/<id>/cloud-plate?printer_id=<id>` checks the assigned Bambu printer, sliced plate, and current AMS slots. It returns the plate type and revision for the operator to confirm.
-- `POST /api/admin/jobs/<id>/cloud-start` accepts `printer_id`, `revision`, and `plate_clear: true`. It submits the confirmed slice through the signed-in Bambu driver. The dashboard waits for printer telemetry before showing the job as printing.
-- `POST /api/admin/jobs/<id>/cloud-release` accepts `printer_id` and `vendor_checked: true`. Use this after you check for pending jobs in Bambu Studio. The printer must report that it is idle.
-- `POST /api/admin/jobs/<id>/status` — JSON `{ "status": "washing"|"curing"|"ready"|"picked_up"|"failed"|"queued"|"cancelled", "est_minutes": optional, "clear_printer": true }` -> updates job (and frees printer if moving to `ready`/`failed`/`cancelled`/`queued` unless printer moved to `done_clear_bed`).
-- `GET /api/admin/jobs/<id>/file` -> downloads uploaded 3D file with safe `Content-Disposition: attachment; filename="..."`.
-- `POST /api/admin/batches` accepts `printer_id`, `resin`, `job_ids`, and `est_minutes`. It reserves the SLA printer and jobs as `assigned` with empty start and end times.
-- `POST /api/admin/batches/<id>/stage` updates the batch, jobs, and printer together. After starting the print in PreForm, send `{"status":"printing"}` to start the estimate. Before confirmation, `{"status":"queued"}` releases the printer and returns the jobs to the queue. After confirmation, use `washing`, `curing`, `ready`, `completed`, or `failed`. Optionally send `est_minutes` for a timed stage or `free_printer: true` to release the printer during washing or curing.
-- `GET /api/admin/batches/zip?job_ids=14,16,19` (and `GET /api/admin/batches/<id>/zip`) -> streams an in-memory `.zip` containing all uploaded files renamed cleanly as `<SZ-014>_<maker>_<orig_filename>`!
-- `POST /api/admin/printers` — JSON `{ "id": optional, "name": "...", "model": "...", "track": "fdm"|"sla", "material": "..." }` -> adds a printer live.
-- `PATCH /api/admin/printers/<id>` — JSON `{ "name"?, "model"?, "status"?, "material"?, "extend_minutes"?, "notes"? }` -> updates printer live (`extend_minutes` adds minutes to `ends_at` on printer + active job/batch).
-- `PATCH /api/admin/printers/<id>` also accepts `{"confirm_plate_clear": true}` for an idle Bambu FDM printer. This records `plate_cleared_at` for the next assignment.
-- `DELETE /api/admin/printers/<id>` -> deletes printer (refuses `409` if currently printing).
-- `PATCH /api/admin/settings` — JSON `{ "intake_open"?, "require_station_code"?, "station_code"?, "announcement"?, "daytime_cap_hours"? }` -> updates settings live.
-- `POST /api/admin/issues/<id>/resolve` -> marks issue resolved.
+## 5. Brand Identity Compliance
 
-## 4. Official Brand Compliance (Vee's `muShenzhen-Brand-Portal`)
-- Palette (`colors.json`):
-  - `brand-green`: `#DFFF2F` (on `#212121` or `#795E4B` ONLY; NEVER green text on white!)
-  - `machines-brown`: `#795E4B`
-  - `shared-offwhite`: `#FAFAED`
-  - `ink`: `#212121`
-  - `logo-black`: `#000000`, `white`: `#FFFFFF`
-  - Optional secondary wash/cure accent if needed: `life-blue` `#00B3FA` (with `#212121` ink, high contrast)
-- Logos: Official SVG files from `static/brand/logos/` (`mushenzhen-simple-white.svg`, `garage-simple-white.svg`, `machines-full-white.svg`, `mushenzhen-full-white.svg`). NEVER retype brand name as logo! Respect clear space & min widths (`≥ 160 px` simple, `≥ 200 px` full).
-- Copy naming: Always lowercase `mushenzhen` and slogan `a city for makers`. Never `muShenzhen`, `Mushenzhen`, or `muSZ` in official brand copy.
-- Attribution: Include `视觉素材来源：mushenzhen` in app footer and A4 poster footer.
-- Fonts: Self-hosted `ChakraPetch-*.ttf` (`font-display: swap`) for English headings, queue codes & timers; system CJK (`PingFang SC`, `Noto Sans CJK SC`, sans-serif) in web app so mobile avoids downloading 7.6 MB CJK fonts over Funnel; local `IBMPlexSansSC-Medium.woff2` / `SemiBold.woff2` used when rendering the printable PDFs!
-- Zero Google Fonts `<link>` anywhere. Zero em-dashes in UI copy.
+- Palette: `#DFFF2F` (acid lime on `#212121` or `#795E4B` only), `#795E4B` (machines brown), `#FAFAED` (off-white paper), `#212121` (ink), `#00B3FA` (wash/cure accent).
+- Mineral Series accents: `01 AMBER #F58A00`, `02 COBALT #1B5CE8`, `03 JADE #008F5A`, `04 RUBY #DC1E3C`, `05 QUARTZ #7C3AED`.
+- Logos: Official unmodified SVGs from `static/brand/logos/`. Attribution `视觉素材来源：mushenzhen` in footers and printables.
+- Typography: Self-hosted `Chakra Petch` (web) and `IBM Plex Sans SC` (printables). Zero external Google Fonts `<link>` dependencies.

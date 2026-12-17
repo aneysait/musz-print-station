@@ -1,0 +1,17 @@
+{
+  "region": "global",
+  "uid": "REPLACE_WITH_BAMBU_UID",
+  "access_token": "REPLACE_WITH_BAMBU_ACCESS_TOKEN",
+  "serial_map": {
+    "20P00A000000001": "01-amber",
+    "20P00A000000002": "02-cobalt",
+    "20P00A000000003": "03-jade"
+  },
+  "lan_printers": {
+    "01-amber": {
+      "serial": "20P00A000000001",
+      "ip": "192.168.1.101",
+      "access_code": "12345678"
+    }
+  }
+}

@@ -22,6 +22,6 @@
   },
   "04-ruby": {
     "protocol": "url",
-    "url": "http://192.168.1.120:8080/shot.jpg"
+    "snapshot_url": "http://192.168.1.120:8080/shot.jpg"
   }
 }
