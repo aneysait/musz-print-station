@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <title>mushenzhen 3D Print Station</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23795E4B'/%3E%3Crect x='2' y='2' width='28' height='28' fill='none' stroke='%23DFFF2F' stroke-width='3'/%3E%3Cpath d='M8 23V9h4l4 6 4-6h4v14h-3.5v-8.5L16 20l-4.5-5.5V23z' fill='%23FFFFFF'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="__BASE__/static/app.css?v=42">
+  <script src="__BASE__/static/app.js?v=47" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand-lockup" href="__BASE__/" aria-label="mushenzhen">
+        <img
+          class="brand-logo-simple"
+          src="__BASE__/static/brand/logos/mushenzhen-simple-white.svg?v=11"
+          alt="mushenzhen"
+          width="331"
+          height="41"
+        >
+      </a>
+      <div class="header-actions">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="lang-btn is-active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="zh">中文</button>
+        </div>
+        <a class="header-link" href="__BASE__/admin" data-i18n="navAdmin">Admin</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <section class="station-bar" aria-label="Station Controls">
+      <div class="station-title-group">
+        <h1 class="station-title" data-i18n="stationTitle">3D Print Station</h1>
+        <div class="station-meta-row">
+          <span id="stationSummary" class="tabular">--</span>
+          <span id="lastUpdated" class="tabular"></span>
+        </div>
+      </div>
+      <div class="station-cta-group">
+        <button type="button" id="openSubmitBtn" class="btn btn--primary btn--hero-cta">
+          <span id="openSubmitMain" class="hero-cta-main" data-i18n="submitPrintJob">+ Submit Print Job</span>
+          <span id="openSubmitSub" class="hero-cta-sub" data-i18n="submitPrintSub">Upload .stl · Pick color · Auto-queued</span>
+        </button>
+      </div>
+    </section>
+
+    <section id="pausedBanner" class="banner banner--paused" role="alert" aria-live="polite" hidden>
+      <div class="banner-paused-head">
+        <div class="banner-label" data-i18n="intakePausedTitle">PRINT SUBMISSIONS CLOSED · OFFICIAL NOTICE</div>
+        <p class="banner-lead" data-i18n="intakePausedLead">New 3D print submissions are no longer accepted.</p>
+      </div>
+      <div class="banner-paused-body">
+        <p class="banner-text banner-policy-text" data-i18n="intakePausedBody">Submissions that do not constitute hardware builds or prototyping components, including figurines, decorative objects, or similar items, will not be printed.</p>
+        <div class="banner-disclaimer">
+          <div class="banner-disclaimer-title" data-i18n="intakePausedDisclaimerLabel">Disclaimer:</div>
+          <p class="banner-text" data-i18n="intakePausedDisclaimer1">As mushenzhen concludes, partner equipment from Bambu Lab and Formlabs is scheduled for return. Accordingly, mushenzhen cannot guarantee the completion of pending print requests. Participants with essential or time-sensitive printing needs are advised to arrange alternative fabrication solutions.</p>
+          <p class="banner-text" data-i18n="intakePausedDisclaimer2">The 3D Print Station is provided strictly as a complimentary, best-effort amenity to support the mushenzhen experience. It is not a mandatory or guaranteed service included with any mushenzhen pass.</p>
+        </div>
+        <p class="banner-text banner-thanks" data-i18n="intakePausedThanks">We thank you for your understanding and cooperation. We wish you a pleasant remainder of your time at mushenzhen.</p>
+      </div>
+      <div class="banner-paused-foot">
+        <p class="banner-signoff" data-i18n="intakePausedSignoff">mushenzhen, a city for makers</p>
+      </div>
+    </section>
+
+    <div id="announcementBanner" class="banner banner--announce" hidden>
+      <div class="banner-label" data-i18n="announcementLabel">STATION NOTICE</div>
+      <p id="announcementText" class="banner-text"></p>
+    </div>
+
+    <div id="deepLinkBanner" hidden><p id="deepLinkText"></p><button type="button" id="deepLinkSubmitBtn"></button></div>
+
+    <section id="myTicketBanner" class="banner banner--ticket" aria-live="polite" hidden>
+      <div class="banner-label" data-i18n="myTicketTitle">MY TICKET</div>
+      <div id="myTicketList" class="ticket-list"></div>
+    </section>
+
+    <section id="printerDetailView" class="printer-detail" aria-live="polite" hidden></section>
+
+    <div id="overviewView">
+    <section id="pickupSection" class="section-block" aria-labelledby="pickupHeading" hidden>
+      <div class="section-head">
+        <h2 id="pickupHeading" class="section-title">
+          <span class="section-tag section-tag--ink" data-i18n="pickupTag">READY</span>
+          <span data-i18n="pickupTitle">Ready for Pickup</span>
+        </h2>
+        <span id="pickupCount" class="section-count">0</span>
+      </div>
+      <div id="pickupGrid" class="pickup-grid"></div>
+    </section>
+
+    <section class="section-block" aria-label="Printers">
+      <span id="fleetCount" hidden>0</span>
+      <div class="fleet-split">
+        <div class="track-group">
+          <div class="track-header">
+            <h3 class="track-header-title" data-i18n="fdmTrackTitle">FDM · Bambu X2D</h3>
+            <span class="track-header-note">01–03</span>
+          </div>
+          <div id="fdmGrid" class="machine-grid"></div>
+        </div>
+
+        <div class="track-group">
+          <div class="track-header track-header--sla">
+            <h3 class="track-header-title" data-i18n="slaTrackTitle">Formlabs SLA</h3>
+            <span class="track-header-note">04–05 · W / C</span>
+          </div>
+          <div id="slaGrid" class="machine-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="queuesSection" class="queues-grid" aria-label="Print Queues" hidden>
+      <div class="section-block">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag">FDM</span>
+            <span data-i18n="fdmQueueTitle">FDM Queue</span>
+          </h2>
+          <span id="fdmQueueCount" class="section-count">0</span>
+        </div>
+        <div id="fdmQueueContainer"></div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">SLA</span>
+            <span data-i18n="slaQueueTitle">Formlabs Resin Queue</span>
+          </h2>
+          <span id="slaQueueCount" class="section-count">0</span>
+        </div>
+        <div id="slaQueueContainer"></div>
+      </div>
+    </section>
+
+    <section id="nonHardwareSection" class="section-block non-hardware-section" aria-labelledby="nonHardwareHeading" hidden>
+      <div class="section-head">
+        <h2 id="nonHardwareHeading" class="section-title">
+          <span class="section-tag section-tag--aside" data-i18n="nonHardwareTag">SET ASIDE</span>
+          <span data-i18n="nonHardwareTitle">Non-Hardware Items · Not Scheduled</span>
+        </h2>
+        <span id="nonHardwareCount" class="section-count">0</span>
+      </div>
+      <p class="non-hardware-note" data-i18n="nonHardwareNote">Figurines, decorative objects, and similar non-hardware submissions have been set aside and will not be printed.</p>
+      <div id="nonHardwareContainer"></div>
+    </section>
+
+    <section class="section-block" aria-label="Station Rules">
+      <details class="rules-details">
+        <summary class="rules-summary" data-i18n="rulesSummary">Station Rules &amp; Safety</summary>
+        <div class="rules-grid">
+          <div class="rule-cell">
+            <h3 class="rule-head" data-i18n="ruleDaytimeHead">Daytime Cap</h3>
+            <ul class="rule-list">
+              <li id="ruleDaytimeItem" data-i18n="ruleDaytime1">Keep daytime FDM prints under 3 hours.</li>
+              <li data-i18n="ruleDaytime2">Clear finished beds promptly when ready.</li>
+            </ul>
+          </div>
+          <div class="rule-cell">
+            <h3 class="rule-head" data-i18n="ruleOvernightHead">Overnight Queue</h3>
+            <ul class="rule-list">
+              <li data-i18n="ruleOvernight1">Mark 3-6h or longer builds as Overnight.</li>
+              <li data-i18n="ruleOvernight2">Verify first layer adhesion before leaving.</li>
+            </ul>
+          </div>
+          <div class="rule-cell">
+            <h3 class="rule-head" data-i18n="ruleSlaHead">Formlabs SLA &amp; IPA</h3>
+            <ul class="rule-list">
+              <li data-i18n="ruleSla1">Operator loads build plates, wash, and UV cure.</li>
+              <li data-i18n="ruleSla2">Wear nitrile gloves near uncured resin and IPA.</li>
+            </ul>
+          </div>
+        </div>
+      </details>
+    </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span class="footer-slogan">mushenzhen · a city for makers</span>
+      <span class="footer-attr">视觉素材来源：mushenzhen</span>
+    </div>
+  </footer>
+
+  <!-- Submit Print Job Modal -->
+  <div id="submitModal" class="modal-backdrop" hidden>
+    <div class="modal-panel modal-panel--submit" role="dialog" aria-modal="true" aria-labelledby="submitModalTitle">
+      <div class="modal-head">
+        <div class="modal-head-main">
+          <h2 id="submitModalTitle" class="modal-title" data-i18n="submitModalTitle">Submit Print Job</h2>
+          <div class="modal-steps" aria-label="Submission steps">
+            <span id="submitStepBadge1" class="modal-step is-active" data-i18n="stepFillDetails">1. Details</span>
+            <span class="modal-step-sep" aria-hidden="true">→</span>
+            <span id="submitStepBadge2" class="modal-step" data-i18n="stepPreviewConfirm">2. 3D Preview</span>
+          </div>
+        </div>
+        <button type="button" class="modal-close" data-close-modal="submitModal" aria-label="Close">X</button>
+      </div>
+      <form id="submitForm" class="modal-body" action="__BASE__/api/jobs" method="post" enctype="multipart/form-data" novalidate>
+        <div id="submitError" class="form-error" hidden></div>
+
+        <div class="field">
+          <span class="field-label" data-i18n="labelTrack">Track</span>
+          <div class="seg-group" id="trackSeg">
+            <button type="button" class="seg-btn is-active" data-track="fdm" data-i18n="trackFdm">FDM</button>
+            <button type="button" class="seg-btn" data-track="sla" data-i18n="trackSla">Formlabs Resin</button>
+          </div>
+          <div id="trackGuide" class="track-guide" aria-live="polite"></div>
+        </div>
+
+        <div class="form-grid form-grid--2">
+          <label class="field">
+            <span class="field-label" data-i18n="labelName">Name</span>
+            <input type="text" id="inputName" name="maker_name" class="input" required maxlength="60" autocomplete="name">
+          </label>
+          <label class="field">
+            <span class="field-label" data-i18n="labelContact">WeChat ID</span>
+            <input type="text" id="inputContact" name="contact" class="input" required maxlength="60">
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label" data-i18n="labelPartName">Part Name</span>
+          <input type="text" id="inputPart" name="part_name" class="input" required maxlength="80">
+        </label>
+
+        <div id="colorModeWrap" class="field">
+          <span class="field-label" data-i18n="labelColorMode">Color Mode</span>
+          <div class="seg-group" id="colorModeSeg">
+            <button type="button" class="seg-btn is-active" data-color-tier="single" data-i18n="colorModeSingle">Single Color</button>
+            <button type="button" class="seg-btn" data-color-tier="dual" data-i18n="colorModeDouble">Double Color (2 AMS)</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div id="colorTimingHint" class="color-timing-callout" role="note" aria-labelledby="colorTimingTitle" hidden>
+            <strong id="colorTimingTitle" class="color-timing-callout__title" data-i18n="colorTimingTitle">Choose “Any” for a much shorter wait.</strong>
+            <span class="color-timing-callout__delay" data-i18n="colorTimingHint">A specific color can add up to 1 day.</span>
+          </div>
+          <span class="field-label" id="materialLabel" data-i18n="labelMaterial">Filament Color</span>
+          <div id="materialChips" class="chip-row"></div>
+        </div>
+
+        <div id="secondaryMaterialWrap" class="field" hidden>
+          <span class="field-label" id="materialLabel2" data-i18n="labelMaterial2">Color 2 (Accent)</span>
+          <div id="materialChips2" class="chip-row"></div>
+        </div>
+
+        <div id="materialRouteHint" class="route-hint" aria-live="polite" hidden></div>
+
+        <div id="dualMethodWrap" class="field" hidden>
+          <span class="field-label" data-i18n="labelDualMethod">Dual-Color Method</span>
+          <div class="dual-method-grid" id="dualMethodSeg" role="group" aria-label="Dual-Color Method">
+            <button type="button" class="dual-method-card is-active" data-dual-method="layer_swap" aria-pressed="true">
+              <span class="dual-card-head">
+                <span class="dual-card-title" data-i18n="dualMethodLayerSwapShort">Layer Height Swap</span>
+                <span class="dual-card-pill tabular">1+ .STL</span>
+              </span>
+              <span class="dual-card-viz" aria-hidden="true">
+                <svg class="dual-card-svg" viewBox="0 0 200 104" width="200" height="104" focusable="false">
+                  <polygon points="78.0,52.4 121.2,77.3 93.0,93.6 49.7,68.7" fill="rgba(33,33,33,0.12)"/>
+                  <polygon points="49.7,65.3 93.0,90.3 93.0,75.9 49.7,50.9" fill="var(--dual-c1-left, #00AE42)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="121.2,74.0 93.0,90.3 93.0,75.9 121.2,59.6" fill="var(--dual-c1-right, #008232)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="78.0,30.3 128.7,59.6 93.0,80.2 42.3,50.9" fill="rgba(223,255,47,0.28)" stroke="#212121" stroke-width="1" stroke-dasharray="3 2.5"/>
+                  <polygon points="78.0,27.9 121.2,52.8 93.0,69.2 49.7,44.2" fill="var(--dual-c2-top, #FFFFFF)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="49.7,50.9 93.0,75.9 93.0,69.2 49.7,44.2" fill="var(--dual-c2-left, #ECECE4)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="121.2,59.6 93.0,75.9 93.0,69.2 121.2,52.8" fill="var(--dual-c2-right, #D4D4C8)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="80.1,29.1 105.0,43.5 90.9,51.6 65.9,37.2" fill="var(--dual-c2-top, #FFFFFF)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="65.9,45.4 90.9,59.8 90.9,51.6 65.9,37.2" fill="var(--dual-c2-left, #ECECE4)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="105.0,51.6 90.9,59.8 90.9,51.6 105.0,43.5" fill="var(--dual-c2-right, #D4D4C8)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polyline points="45.2,48.3 93.0,75.9 125.8,56.9" fill="none" stroke="#DFFF2F" stroke-width="3.2" stroke-linejoin="round"/>
+                  <polyline points="45.2,48.3 93.0,75.9 125.8,56.9" fill="none" stroke="#212121" stroke-width="1.6" stroke-dasharray="4 2.5" stroke-linejoin="round"/>
+                  <line x1="127" y1="56.5" x2="144" y2="56.5" stroke="#212121" stroke-width="1.2" stroke-dasharray="2.5 2"/>
+                  <line x1="166" y1="22" x2="166" y2="86" stroke="#795E4B" stroke-width="1.4"/>
+                  <polygon points="166,18 162.5,24 169.5,24" fill="#795E4B"/>
+                  <polygon points="166,90 162.5,84 169.5,84" fill="#795E4B"/>
+                  <rect x="143" y="47" width="46" height="19" fill="#212121"/>
+                  <text x="166" y="60" text-anchor="middle" fill="#DFFF2F" font-size="10" font-weight="700" font-family="Chakra Petch, sans-serif" letter-spacing="0.5">SWAP Z</text>
+                  <rect x="12" y="16" width="32" height="16" fill="#FFFFFF" stroke="#212121" stroke-width="1.2"/>
+                  <rect x="16" y="20" width="8" height="8" fill="var(--dual-c2-left, #ECECE4)" stroke="#212121" stroke-width="1"/>
+                  <text x="28" y="27.5" fill="#212121" font-size="9.5" font-weight="700" font-family="Chakra Petch, sans-serif">#2</text>
+                  <line x1="44" y1="24" x2="62" y2="34" stroke="#212121" stroke-width="1"/>
+                  <rect x="12" y="74" width="32" height="16" fill="#FFFFFF" stroke="#212121" stroke-width="1.2"/>
+                  <rect x="16" y="78" width="8" height="8" fill="var(--dual-c1-left, #00AE42)" stroke="#212121" stroke-width="1"/>
+                  <text x="28" y="85.5" fill="#212121" font-size="9.5" font-weight="700" font-family="Chakra Petch, sans-serif">#1</text>
+                  <line x1="44" y1="82" x2="60" y2="75" stroke="#212121" stroke-width="1"/>
+                </svg>
+              </span>
+              <span class="dual-card-sub" data-i18n="dualCardSubLayerSwap">Horizontal split at one Z height · Signs &amp; logos</span>
+            </button>
+            <button type="button" class="dual-method-card" data-dual-method="two_part" aria-pressed="false">
+              <span class="dual-card-head">
+                <span class="dual-card-title" data-i18n="dualMethodTwoPartShort">Two Aligned Parts</span>
+                <span class="dual-card-pill tabular">2 .STL</span>
+              </span>
+              <span class="dual-card-viz" aria-hidden="true">
+                <svg class="dual-card-svg" viewBox="0 0 200 104" width="200" height="104" focusable="false">
+                  <polygon points="78.0,44.6 107.0,61.4 97.1,67.1 81.8,58.3 67.3,66.6 53.6,58.7" fill="rgba(33,33,33,0.12)"/>
+                  <polygon points="105.4,71.9 120.7,80.7 106.2,89.1 91.0,80.3" fill="rgba(33,33,33,0.12)"/>
+                  <polygon points="81.8,55.6 97.1,64.4 97.1,42.4 81.8,33.6" fill="var(--dual-c1-left, #00AE42)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="107.0,58.7 97.1,64.4 97.1,42.4 107.0,36.7" fill="var(--dual-c1-right, #008232)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="81.8,55.6 67.3,64.0 67.3,42.0 81.8,33.6" fill="var(--dual-c1-right, #008232)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="53.6,56.1 67.3,64.0 67.3,42.0 53.6,34.1" fill="var(--dual-c1-left, #00AE42)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="78.0,20.0 107.0,36.7 97.1,42.4 81.8,33.6 67.3,42.0 53.6,34.1" fill="var(--dual-c1-top, #2CC868)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="105.4,47.3 120.7,56.1 106.2,64.4 91.0,55.6" fill="var(--dual-c2-top, #FFFFFF)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="91.0,77.6 106.2,86.4 106.2,64.4 91.0,55.6" fill="var(--dual-c2-left, #ECECE4)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <polygon points="120.7,78.1 106.2,86.4 106.2,64.4 120.7,56.1" fill="var(--dual-c2-right, #D4D4C8)" stroke="#212121" stroke-width="1.35" stroke-linejoin="round"/>
+                  <line x1="89.5" y1="65.8" x2="73.2" y2="56.4" stroke="#795E4B" stroke-width="2" stroke-dasharray="3 2"/>
+                  <polygon points="69.5,54.2 76.2,54.8 73.2,60.0" fill="#795E4B"/>
+                  <line x1="104.2" y1="46.5" x2="100.2" y2="44.2" stroke="#795E4B" stroke-width="1.8"/>
+                  <polygon points="97.4,42.6 103.0,43.0 100.6,47.2" fill="#795E4B"/>
+                  <rect x="8" y="15" width="46" height="17" fill="#FFFFFF" stroke="#212121" stroke-width="1.2"/>
+                  <rect x="12" y="19.5" width="8" height="8" fill="var(--dual-c1-left, #00AE42)" stroke="#212121" stroke-width="1"/>
+                  <text x="23" y="27" fill="#212121" font-size="9.2" font-weight="700" font-family="Chakra Petch, sans-serif">1.STL</text>
+                  <line x1="54" y1="24" x2="65" y2="29" stroke="#212121" stroke-width="1"/>
+                  <rect x="142" y="54" width="48" height="17" fill="#FFFFFF" stroke="#212121" stroke-width="1.2"/>
+                  <rect x="146" y="58.5" width="8" height="8" fill="var(--dual-c2-left, #ECECE4)" stroke="#212121" stroke-width="1"/>
+                  <text x="157" y="66" fill="#212121" font-size="9.2" font-weight="700" font-family="Chakra Petch, sans-serif">2.STL</text>
+                  <line x1="142" y1="62.5" x2="122" y2="65" stroke="#212121" stroke-width="1"/>
+                </svg>
+              </span>
+              <span class="dual-card-sub" data-i18n="dualCardSubTwoPart">2 STLs from same CAD origin · Any 3D shape</span>
+            </button>
+          </div>
+          <div id="dualMethodHint" class="track-guide track-guide--subtle" aria-live="polite"></div>
+        </div>
+
+        <div class="field">
+          <span class="field-label" id="fileLabel1" data-i18n="labelFileUpload">3D Model Files (.stl only, up to 10)</span>
+          <div id="fileDropWrap" class="file-drop">
+            <input type="file" id="inputFile" name="file" accept=".stl" multiple>
+            <div id="fileHint1" class="file-hint" data-i18n="fileHint">Upload 1 to 10 .stl files for one build plate (30 MB combined). Dimensions and print time appear right away.</div>
+            <div id="stlMeta" class="stl-meta" hidden></div>
+          </div>
+          <div id="stlFileList" class="stl-file-list" hidden></div>
+        </div>
+
+        <div id="fileDropWrap2" class="field" hidden>
+          <span class="field-label" id="fileLabel2" data-i18n="labelFileUpload2">Color 2 .stl: Accent Part</span>
+          <div class="file-drop file-drop--secondary">
+            <input type="file" id="inputFile2" name="file2" accept=".stl">
+            <div id="fileHint2" class="file-hint" data-i18n="fileHint2">Export both .stl parts from the same CAD origin so they align automatically.</div>
+            <div id="stlMeta2" class="stl-meta" hidden></div>
+          </div>
+        </div>
+
+        <label id="stationCodeField" class="field">
+          <span class="field-label" data-i18n="labelStationCode">4-Digit Station Code</span>
+          <input type="text" id="inputStationCode" name="station_code" class="input tabular" inputmode="numeric" maxlength="8" autocomplete="off">
+        </label>
+
+        <div id="resinRulesWrap" class="field" hidden>
+          <span class="field-label" data-i18n="labelResinAgreement">Resin Safety Agreement (Required)</span>
+          <label class="check-box">
+            <input type="checkbox" id="inputResinRules" name="resin_rules_ok">
+            <span data-i18n="resinRulesCheck">I understand and accept: Staff handle Formlabs batching, IPA wash, and UV cure. I will not touch uncured resin or IPA without nitrile gloves.</span>
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label" data-i18n="labelNotes">Notes (Optional)</span>
+          <input type="text" id="inputNotes" name="notes" class="input" maxlength="160">
+        </label>
+
+        <button type="submit" id="submitFormBtn" class="btn btn--primary btn--block" data-i18n="previewAndConfirm">Preview &amp; Confirm →</button>
+      </form>
+      <div id="submitConfirmStep" class="modal-body confirm-body" hidden>
+        <div id="confirmStlViewer" class="stl-viewer-wrap stl-viewer-wrap--confirm">
+          <canvas id="confirmStlCanvas" class="stl-viewer-canvas stl-viewer-canvas--confirm"></canvas>
+          <div class="stl-viewer-hint stl-viewer-hint--confirm" data-i18n="confirmDragHint">Drag to inspect how your part sits on the build plate</div>
+          <div class="stl-viewer-status" data-stl-status data-i18n="loading3d">Loading 3D preview...</div>
+          <div class="stl-viewer-bar stl-viewer-bar--confirm">
+            <span class="stl-overhang-legend" data-stl-overhang-legend hidden>
+              <span class="stl-overhang-dot" aria-hidden="true"></span>
+              <span data-i18n="overhangLegend">Overhangs (&gt;45°)</span>
+            </span>
+            <span id="confirmBedTag" class="stl-bed-tag tabular"></span>
+            <div class="stl-viewer-btns">
+              <button type="button" id="confirmZoomBtn" class="stl-viewer-btn" data-stl-zoom data-i18n="btnZoomPart">Zoom Part</button>
+              <button type="button" id="confirmResetBtn" class="stl-viewer-btn" data-stl-reset data-i18n="resetView">Reset View</button>
+            </div>
+          </div>
+        </div>
+        <div id="confirmSwapControl" class="swap-control" hidden>
+          <div class="swap-control-head">
+            <span class="swap-control-title" data-i18n="swapHeightLabel">Color Swap Height</span>
+            <div class="swap-control-value tabular">
+              <strong id="confirmSwapValue">14.0 mm</strong>
+              <span id="confirmSwapLayer" class="swap-layer-pill">Layer 70</span>
+            </div>
+          </div>
+          <input type="range" id="confirmSwapSlider" class="swap-slider" min="0.6" max="20" step="0.2" value="10" aria-label="Color swap height in millimeters">
+          <div id="confirmSwapBreakdown" class="swap-breakdown tabular"></div>
+        </div>
+        <div id="confirmDualLegend" class="dual-legend" hidden></div>
+        <div id="confirmSummaryCard" class="confirm-summary-card"></div>
+        <p id="confirmUploadStatus" class="form-help" role="status" hidden></p>
+        <div id="confirmError" class="form-error" role="alert" hidden></div>
+        <div class="confirm-actions">
+          <button type="button" id="confirmBackBtn" class="btn btn--back" data-i18n="btnBackEdit">← Back / Edit</button>
+          <button type="button" id="confirmSubmitBtn" class="btn btn--primary" data-i18n="btnConfirmJoin">Confirm &amp; Join Queue</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Report Issue / Failed Print Modal -->
+  <div id="issueModal" class="modal-backdrop" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="issueModalTitle">
+      <div class="modal-head">
+        <h2 id="issueModalTitle" class="modal-title" data-i18n="issueModalTitle">Report Failed Print / Issue</h2>
+        <button type="button" class="modal-close" data-close-modal="issueModal" aria-label="Close">X</button>
+      </div>
+      <form id="issueForm" class="modal-body" action="__BASE__/api/issues" method="post" novalidate>
+        <div id="issueError" class="form-error" hidden></div>
+
+        <label class="field">
+          <span class="field-label" data-i18n="labelPrinter">Printer</span>
+          <select id="issuePrinter" name="printer_id" class="select" required></select>
+        </label>
+
+        <label class="field">
+          <span class="field-label" data-i18n="labelYourName">Your Name</span>
+          <input type="text" id="issueReporter" name="reporter" class="input" required maxlength="60">
+        </label>
+
+        <div class="field">
+          <span class="field-label" data-i18n="labelQuickReason">Quick Reason</span>
+          <div id="issueChips" class="chip-row"></div>
+        </div>
+
+        <label class="field">
+          <span class="field-label" data-i18n="labelIssueDetails">Details</span>
+          <textarea id="issueReason" name="reason" class="textarea" required maxlength="240"></textarea>
+        </label>
+
+        <label id="issueCodeField" class="field">
+          <span class="field-label" data-i18n="labelStationCode">4-Digit Station Code</span>
+          <input type="text" id="issueStationCode" name="station_code" class="input tabular" inputmode="numeric" maxlength="8" autocomplete="off">
+        </label>
+
+        <button type="submit" id="issueSubmitBtn" class="btn btn--danger btn--block" data-i18n="sendIssue">Flag Issue</button>
+      </form>
+    </div>
+  </div>
+
+  <dialog id="partPreviewDialog" class="part-preview-dialog" aria-labelledby="partPreviewTitle">
+    <div class="modal-head">
+      <h2 id="partPreviewTitle" class="modal-title"></h2>
+      <form method="dialog">
+        <button class="modal-close" data-i18n="closePartPreview" autofocus>Close preview</button>
+      </form>
+    </div>
+    <div class="part-preview-content">
+      <div class="part-preview-toolbar">
+        <div id="partPreviewColors" class="part-preview-colors" hidden></div>
+        <div id="partPreviewModeBar" class="part-preview-mode-bar" role="group" aria-label="Preview mode" hidden>
+          <button type="button" id="partPreviewBtn3d" class="part-preview-mode-btn is-active" data-part-preview-mode="3d" data-i18n="previewMode3d">3D Model</button>
+          <button type="button" id="partPreviewBtnPng" class="part-preview-mode-btn" data-part-preview-mode="png" data-i18n="previewModePng">Plate PNG</button>
+        </div>
+      </div>
+      <div id="partPreview3dStage" class="part-preview-3d-stage stl-viewer-wrap" hidden>
+        <img id="partPreview3dPoster" class="part-preview-3d-poster" alt="" hidden>
+        <canvas class="stl-viewer-canvas part-preview-3d-canvas" width="640" height="440" aria-label="Interactive 3D model preview"></canvas>
+        <div class="stl-viewer-status" data-stl-status data-i18n="previewLoading3d">Loading 3D model...</div>
+        <div class="stl-viewer-bar">
+          <span class="stl-viewer-hint" data-i18n="preview3dHint">Drag: rotate · Scroll/pinch: zoom · Right-drag/2-finger: pan</span>
+          <div class="stl-viewer-btns">
+            <button type="button" class="stl-viewer-btn" data-stl-reset data-i18n="resetView">Reset View</button>
+          </div>
+        </div>
+      </div>
+      <div id="partPreviewImageStage" class="part-preview-image-stage"><img id="partPreviewImage" alt=""></div>
+      <p id="partPreviewNote" class="part-preview-note" data-i18n="previewSliceColors" hidden>Some areas show the original slice colors.</p>
+    </div>
+  </dialog>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <script id="initialState" type="application/json">__INITIAL_STATE__</script>
+</body>
+</html>

@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <title>mushenzhen Operator Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23212121'/%3E%3Crect x='2' y='2' width='28' height='28' fill='none' stroke='%23DFFF2F' stroke-width='3'/%3E%3Cpath d='M8 23V9h4l4 6 4-6h4v14h-3.5v-8.5L16 20l-4.5-5.5V23z' fill='%23FFFFFF'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="__BASE__/static/app.css?v=42">
+</head>
+<body>
+  <header class="site-header site-header--admin">
+    <div class="header-inner">
+      <a class="brand-lockup" href="__BASE__/" aria-label="mushenzhen">
+        <img
+          class="brand-logo-simple"
+          src="__BASE__/static/brand/logos/mushenzhen-simple-white.svg?v=11"
+          alt="mushenzhen"
+          width="331"
+          height="41"
+        >
+      </a>
+      <div class="header-actions">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="lang-btn is-active" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="zh">中文</button>
+        </div>
+        <a class="header-link" href="__BASE__/" data-i18n="navPublic">Public</a>
+        <button type="button" id="logoutBtn" class="header-link" hidden data-i18n="navLogout">Logout</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="admin-subbrand-bar">
+    <div class="admin-subbrand-inner">
+      <img
+        class="brand-logo-garage"
+        src="__BASE__/static/brand/logos/garage-simple-white.svg?v=11"
+        alt="mushenzhen garage"
+        width="203"
+        height="47"
+      >
+      <div class="station-meta-row">
+        <span id="adminCodePill" class="pill pill--free" hidden>CODE: ----</span>
+        <button type="button" id="adminRefreshBtn" class="btn btn--ghost-dark btn--xs" hidden data-i18n="refresh">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <main class="page-main">
+    <!-- PIN Login View -->
+    <section id="loginView" class="admin-login-wrap" aria-labelledby="loginTitle">
+      <div class="admin-login-head">
+        <div class="station-kicker" data-i18n="operatorKicker">OPERATOR ACCESS</div>
+        <h1 id="loginTitle" class="modal-title" data-i18n="loginHeading">Station Admin PIN</h1>
+      </div>
+      <form id="loginForm" class="admin-login-body" action="__BASE__/api/admin/login" method="post" novalidate>
+        <div id="loginError" class="form-error" hidden></div>
+        <label class="field">
+          <span class="field-label" data-i18n="pinLabel">Enter Operator PIN</span>
+          <input
+            type="password"
+            id="pinInput"
+            class="input pin-input"
+            inputmode="numeric"
+            autocomplete="current-password"
+            required
+          >
+        </label>
+        <button type="submit" id="loginSubmitBtn" class="btn btn--primary btn--block" data-i18n="unlockBtn">Unlock Console</button>
+      </form>
+    </section>
+
+    <!-- Authenticated Operator Console -->
+    <div id="consoleView" hidden>
+      <nav class="admin-tabs" role="tablist" aria-label="Operator Sections">
+        <button type="button" class="admin-tab is-active" role="tab" data-tab="fdm">
+          <span data-i18n="tabFdm">FDM Queue</span>
+          <span id="tabCountFdm" class="admin-tab-count">0</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" data-tab="sla">
+          <span data-i18n="tabSla">Batch / SLA</span>
+          <span id="tabCountSla" class="admin-tab-count">0</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" data-tab="fleet">
+          <span data-i18n="tabFleet">Fleet</span>
+          <span id="tabCountFleet" class="admin-tab-count">0</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" data-tab="issues">
+          <span data-i18n="tabIssues">Issues</span>
+          <span id="tabCountIssues" class="admin-tab-count">0</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" data-tab="archive">
+          <span data-i18n="tabArchive">Archive</span>
+          <span id="tabCountArchive" class="admin-tab-count">0</span>
+        </button>
+      </nav>
+
+      <!-- TAB 1: Batch / SLA -->
+      <section id="panelSla" class="section-block" role="tabpanel" hidden style="margin-top: 16px;">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag">SLA</span>
+            <span data-i18n="slaPrintersHead">SLA Printers</span>
+          </h2>
+        </div>
+        <div id="slaPrintersList" class="machine-grid"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">SLA</span>
+            <span data-i18n="slaQueuedHead">Queued Resin Pools</span>
+          </h2>
+        </div>
+        <div id="slaPoolList" class="section-block"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag">LIVE</span>
+            <span data-i18n="slaActiveHead">Active SLA Batches</span>
+          </h2>
+        </div>
+        <div id="slaActiveBatches" class="section-block"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">READY</span>
+            <span data-i18n="slaReadyHead">Ready SLA Pickups</span>
+          </h2>
+        </div>
+        <div id="slaReadyList" class="section-block"></div>
+
+        <div id="slaAsideSection" class="section-block" hidden style="margin-top: 22px; padding-top: 14px; border-top: 2px dashed var(--alert-red);">
+          <div class="section-head">
+            <h2 class="section-title">
+              <span class="section-tag section-tag--aside" data-i18n="badgeNonHardware">NON-HARDWARE</span>
+              <span data-i18n="slaAsideHead">Set Aside · Non-Hardware SLA</span>
+            </h2>
+            <div class="queue-row-badges">
+              <span id="slaAsideCount" class="section-count">0</span>
+              <button type="button" class="btn btn--xs" id="toggleSlaAsideBtn" data-toggle-aside-section="sla" aria-expanded="true"></button>
+            </div>
+          </div>
+          <div id="slaAsideBody" class="section-block">
+            <div id="slaAsidePoolList" class="section-block"></div>
+          </div>
+        </div>
+
+        <div id="slaHiddenSection" class="section-block" hidden style="margin-top: 22px; padding-top: 14px; border-top: 2px dashed var(--machines-brown);">
+          <div class="section-head">
+            <h2 class="section-title">
+              <span class="section-tag" data-i18n="badgeHiddenPublic">HIDDEN</span>
+              <span data-i18n="slaHiddenHead">Hidden SLA Jobs</span>
+            </h2>
+            <div class="queue-row-badges">
+              <span id="slaHiddenCount" class="section-count">0</span>
+              <button type="button" class="btn btn--xs" id="toggleSlaHiddenBtn" data-toggle-hidden-section="sla" aria-expanded="true"></button>
+            </div>
+          </div>
+          <div id="slaHiddenBody" class="section-block">
+            <div id="slaHiddenPoolList" class="section-block"></div>
+            <div id="slaHiddenReadyList" class="section-block" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: FDM Queue -->
+      <section id="panelFdm" class="section-block" role="tabpanel" style="margin-top: 16px;">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag">FDM</span>
+            <span data-i18n="fdmActivePrintersHead">FDM Printers</span>
+          </h2>
+        </div>
+        <div id="fdmPrintersList" class="machine-grid"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">QUEUE</span>
+            <span data-i18n="fdmQueuedJobsHead">Queued FDM Jobs</span>
+          </h2>
+          <span id="fdmQueuedCount" class="section-count">0</span>
+        </div>
+        <div id="fdmQueuedList" class="section-block"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">PICKUP</span>
+            <span data-i18n="fdmReadyHead">Ready for Pickup</span>
+          </h2>
+          <span id="fdmReadyCount" class="section-count">0</span>
+        </div>
+        <div id="fdmReadyList" class="section-block"></div>
+
+        <div id="fdmAsideSection" class="section-block" hidden style="margin-top: 22px; padding-top: 14px; border-top: 2px dashed var(--alert-red);">
+          <div class="section-head">
+            <h2 class="section-title">
+              <span class="section-tag section-tag--aside" data-i18n="badgeNonHardware">NON-HARDWARE</span>
+              <span data-i18n="fdmAsideHead">Set Aside · Non-Hardware FDM</span>
+            </h2>
+            <div class="queue-row-badges">
+              <span id="fdmAsideCount" class="section-count">0</span>
+              <button type="button" class="btn btn--xs" id="toggleFdmAsideBtn" data-toggle-aside-section="fdm" aria-expanded="true"></button>
+            </div>
+          </div>
+          <div id="fdmAsideBody" class="section-block">
+            <div id="fdmAsideList" class="section-block"></div>
+          </div>
+        </div>
+
+        <div id="fdmHiddenSection" class="section-block" hidden style="margin-top: 22px; padding-top: 14px; border-top: 2px dashed var(--machines-brown);">
+          <div class="section-head">
+            <h2 class="section-title">
+              <span class="section-tag" data-i18n="badgeHiddenPublic">HIDDEN</span>
+              <span data-i18n="fdmHiddenHead">Hidden FDM Jobs</span>
+            </h2>
+            <div class="queue-row-badges">
+              <span id="fdmHiddenCount" class="section-count">0</span>
+              <button type="button" class="btn btn--xs" id="toggleFdmHiddenBtn" data-toggle-hidden-section="fdm" aria-expanded="true"></button>
+            </div>
+          </div>
+          <div id="fdmHiddenBody" class="section-block">
+            <div id="fdmHiddenList" class="section-block"></div>
+            <div id="fdmHiddenReadyList" class="section-block" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Fleet & Settings -->
+      <section id="panelFleet" class="section-block" role="tabpanel" hidden style="margin-top: 16px;">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag">STATION</span>
+            <span data-i18n="settingsHead">Station Controls</span>
+          </h2>
+        </div>
+        <div id="settingsPanel" class="op-card"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">FLEET</span>
+            <span data-i18n="printersHead">Printers</span>
+          </h2>
+          <button type="button" id="openAddPrinterBtn" class="btn btn--primary btn--xs" data-i18n="addPrinterBtn">+ Add Printer</button>
+        </div>
+        <div id="fleetEditList" class="machine-grid"></div>
+      </section>
+
+      <!-- TAB 4: Issues & Log -->
+      <section id="panelIssues" class="section-block" role="tabpanel" hidden style="margin-top: 16px;">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag">OPEN</span>
+            <span data-i18n="openIssuesHead">Open Issues</span>
+          </h2>
+        </div>
+        <div id="issuesList" class="section-block"></div>
+
+        <div class="section-head" style="margin-top: 10px;">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">LOG</span>
+            <span data-i18n="historyHead">Recent History</span>
+          </h2>
+          <button type="button" class="btn btn--xs" data-open-archive data-i18n="openFullArchive">View all →</button>
+        </div>
+        <div id="historyList" class="section-block"></div>
+      </section>
+
+      <!-- TAB 5: Archived Prints -->
+      <section id="panelArchive" class="section-block" role="tabpanel" hidden style="margin-top: 16px;">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="section-tag section-tag--ink">ARCHIVE</span>
+            <span data-i18n="archiveHead">Archived Prints</span>
+          </h2>
+          <span id="archiveShowingCount" class="section-count tabular">0</span>
+        </div>
+
+        <div id="archiveToolbar" class="op-card archive-toolbar">
+          <div id="archiveStatusChips" class="chip-row" role="group" aria-label="Archive status filter">
+            <button type="button" class="chip is-active" data-archive-status="picked_up">
+              <span data-i18n="archiveFilterPickedUp">Picked Up</span>
+              <span class="archive-chip-count tabular" data-archive-count="picked_up">0</span>
+            </button>
+            <button type="button" class="chip" data-archive-status="all">
+              <span data-i18n="archiveFilterAll">All</span>
+              <span class="archive-chip-count tabular" data-archive-count="total">0</span>
+            </button>
+            <button type="button" class="chip" data-archive-status="cancelled">
+              <span data-i18n="archiveFilterCancelled">Cancelled</span>
+              <span class="archive-chip-count tabular" data-archive-count="cancelled">0</span>
+            </button>
+            <button type="button" class="chip" data-archive-status="failed">
+              <span data-i18n="archiveFilterFailed">Failed</span>
+              <span class="archive-chip-count tabular" data-archive-count="failed">0</span>
+            </button>
+          </div>
+
+          <div class="archive-controls-row">
+            <div id="archiveTrackChips" class="chip-row archive-track-chips" role="group" aria-label="Track filter">
+              <button type="button" class="chip is-active" data-archive-track="all" data-i18n="archiveTrackAll">All</button>
+              <button type="button" class="chip" data-archive-track="fdm">FDM</button>
+              <button type="button" class="chip" data-archive-track="sla">SLA</button>
+            </div>
+            <select id="archiveSort" class="select archive-sort" aria-label="Sort order">
+              <option value="archived_desc" data-i18n="archiveSortArchivedDesc">Newest archived</option>
+              <option value="archived_asc" data-i18n="archiveSortArchivedAsc">Oldest archived</option>
+              <option value="completed_desc" data-i18n="archiveSortCompletedDesc">Newest printed</option>
+              <option value="completed_asc" data-i18n="archiveSortCompletedAsc">Oldest printed</option>
+              <option value="code_desc" data-i18n="archiveSortCodeDesc">Ticket # (High → Low)</option>
+              <option value="code_asc" data-i18n="archiveSortCodeAsc">Ticket # (SZ-001 → Latest)</option>
+            </select>
+            <input
+              type="search"
+              id="archiveSearch"
+              class="input archive-search"
+              autocomplete="off"
+              data-i18n-placeholder="archiveSearchPlaceholder"
+              placeholder="Search code, maker, WeChat, part, color..."
+            >
+          </div>
+        </div>
+
+        <div id="archiveList" class="section-block"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span class="footer-slogan">mushenzhen · a city for makers</span>
+      <span class="footer-attr">视觉素材来源：mushenzhen</span>
+    </div>
+  </footer>
+
+  <!-- Add Printer Modal -->
+  <div id="addPrinterModal" class="modal-backdrop" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="addPrinterTitle">
+      <div class="modal-head">
+        <h2 id="addPrinterTitle" class="modal-title" data-i18n="addPrinterModalTitle">Add Printer</h2>
+        <button type="button" class="modal-close" data-close-modal="addPrinterModal" aria-label="Close">X</button>
+      </div>
+      <form id="addPrinterForm" class="modal-body" action="__BASE__/api/admin/printers" method="post" novalidate>
+        <div id="addPrinterError" class="form-error" hidden></div>
+        <label class="field">
+          <span class="field-label" data-i18n="printerNameLabel">Printer Name</span>
+          <input type="text" id="newPrinterName" class="input" placeholder="06 · ONYX" required maxlength="40">
+        </label>
+        <label class="field">
+          <span class="field-label" data-i18n="printerModelLabel">Model</span>
+          <input type="text" id="newPrinterModel" class="input" placeholder="Bambu Lab X2D / Formlabs Form Studio" required maxlength="60">
+        </label>
+        <label class="field">
+          <span class="field-label" data-i18n="printerTrackLabel">Track</span>
+          <select id="newPrinterTrack" class="select">
+            <option value="fdm">FDM</option>
+            <option value="sla">Formlabs SLA</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label" data-i18n="printerMaterialLabel">Loaded Material / Resin</span>
+          <input type="text" id="newPrinterMaterial" class="input" placeholder="Leave blank if unlinked" maxlength="60">
+        </label>
+        <button type="submit" class="btn btn--primary btn--block" data-i18n="createPrinterBtn">Create Printer</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <script src="__BASE__/static/stl_viewer.js?v=9"></script>
+  <script src="__BASE__/static/admin.js?v=25"></script>
+</body>
+</html>

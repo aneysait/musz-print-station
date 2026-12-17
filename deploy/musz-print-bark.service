@@ -1,0 +1,24 @@
+[Unit]
+Description=Print Station queue notifications to Bark
+After=network-online.target musz-print-queue.service
+Wants=network-online.target musz-print-queue.service
+
+[Service]
+Type=simple
+User=musz
+Group=musz
+WorkingDirectory=/home/musz/musz_print_station
+LoadCredential=bark-url:/etc/musz-print-station/bark.url
+StateDirectory=musz-print-bark
+StateDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/musz/musz_print_station/tools/bark_queue.py /home/musz/musz_print_station/data/print_queue.sqlite3
+Restart=on-failure
+RestartSec=8s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

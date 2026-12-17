@@ -1,0 +1,9 @@
+{
+  "pin_salt": "REPLACE_WITH_32_HEX_CHARS",
+  "pin_hash": "REPLACE_WITH_PBKDF2_SHA256_HEX",
+  "pin_iterations": 200000,
+  "cookie_secret": "REPLACE_WITH_64_HEX_CHARS",
+  "snapshot_token": "REPLACE_WITH_64_HEX_CHARS",
+  "secure_cookies": true,
+  "direct_download_base": "https://origin.example.com/musz-print"
+}

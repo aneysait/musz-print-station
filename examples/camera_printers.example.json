@@ -1,0 +1,27 @@
+{
+  "01-amber": {
+    "ip": "192.168.1.101",
+    "access_code": "12345678",
+    "protocol": "rtsps",
+    "serial": "20P00A000000001",
+    "subnet": "192.168.1.0/24"
+  },
+  "02-cobalt": {
+    "ip": "192.168.1.102",
+    "access_code": "87654321",
+    "protocol": "rtsps",
+    "serial": "20P00A000000002",
+    "subnet": "192.168.1.0/24"
+  },
+  "03-jade": {
+    "ip": "192.168.1.103",
+    "access_code": "11223344",
+    "protocol": "rtsps",
+    "serial": "20P00A000000003",
+    "subnet": "192.168.1.0/24"
+  },
+  "04-ruby": {
+    "protocol": "url",
+    "url": "http://192.168.1.120:8080/shot.jpg"
+  }
+}

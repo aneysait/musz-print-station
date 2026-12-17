@@ -1,0 +1,36 @@
+# Python bytecode and virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# macOS and editor metadata
+.DS_Store
+*.orig
+*.bak
+*.swp
+.idea/
+.vscode/
+
+# Runtime database, uploads, and generated outputs
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+printables/output/
+
+# Secrets, local PINs, credentials, and environment files
+.admin_pin.local
+.env
+*.env
+!examples/*.env.example
+config.json
+bambu_cloud.json
+formlabs_cloud.json
+camera_printers.json
+bark.url
+sync_state.json
+monitor_state.json
+*.pem
+*.key
