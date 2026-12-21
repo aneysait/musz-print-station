@@ -741,6 +741,37 @@
     fdmSelectedEta.clear();
     fleetDrafts.clear();
     sectionMarkup.clear();
+    [
+      "slaPrintersList",
+      "slaPoolList",
+      "slaActiveBatches",
+      "slaReadyList",
+      "slaAsidePoolList",
+      "slaHiddenPoolList",
+      "slaHiddenReadyList",
+      "fdmPrintersList",
+      "fdmQueuedList",
+      "fdmReadyList",
+      "fdmAsideList",
+      "fdmHiddenList",
+      "fdmHiddenReadyList",
+      "settingsPanel",
+      "fleetEditList",
+      "issuesList",
+      "historyList",
+      "archiveList"
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    });
+    ["slaAsideSection", "slaHiddenSection", "fdmAsideSection", "fdmHiddenSection"].forEach((id) => {
+      const el = $(id);
+      if (el) el.hidden = true;
+    });
+    const codePill = $("adminCodePill");
+    if (codePill) codePill.textContent = "CODE: ----";
+    const archiveSearch = $("archiveSearch");
+    if (archiveSearch) archiveSearch.value = "";
     $("addPrinterModal").hidden = true;
     $("loginView").hidden = false;
     $("consoleView").hidden = true;
@@ -2552,7 +2583,15 @@
     $("logoutBtn").addEventListener("click", async () => {
       try {
         await apiCall("/api/admin/logout", { method: "POST" });
-      } catch (_) {}
+      } catch (err) {
+        if ($("loginView").hidden) {
+          showToast(
+            (err && err.message ? err.message : t("errNetwork")) + "; session may still be active.",
+            true
+          );
+        }
+        return;
+      }
       showLogin();
     });
 

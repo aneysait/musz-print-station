@@ -34,14 +34,19 @@ class PushError(Exception):
 def read_queue(database: Path, previous: QueueState | None) -> tuple[QueueState, list[tuple[str, str]]]:
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)) as conn:
         conn.execute("BEGIN")
-        latest_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM jobs").fetchone()[0]
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        hw_filter = " AND COALESCE(non_hardware, 0) = 0" if "non_hardware" in cols else ""
+        latest_id = conn.execute(
+            f"SELECT COALESCE(MAX(id), 0) FROM jobs WHERE 1=1{hw_filter}"
+        ).fetchone()[0]
         waiting = tuple(row[0] for row in conn.execute(
-            "SELECT code FROM jobs WHERE status = 'queued' AND printer_id IS NULL ORDER BY id"
+            f"SELECT code FROM jobs WHERE status = 'queued' AND printer_id IS NULL{hw_filter} ORDER BY id"
         ))
         submitted = []
         if previous is not None and latest_id > previous.last_job_id:
             submitted = conn.execute(
-                "SELECT code, track FROM jobs WHERE id > ? ORDER BY id", (previous.last_job_id,)
+                f"SELECT code, track FROM jobs WHERE id > ?{hw_filter} ORDER BY id",
+                (previous.last_job_id,),
             ).fetchall()
     return QueueState(latest_id, waiting), submitted
 

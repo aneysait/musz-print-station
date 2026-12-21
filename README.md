@@ -228,7 +228,7 @@ export MUSZ_DATA_DIR="./data"
 python3 server.py
 ```
 
-On first startup, `server.py` creates `data/config.json` (mode `0600`, with a PBKDF2-SHA256 PIN hash, cookie secret, and snapshot token) and prints the generated 6-digit Admin PIN to `stderr`.
+On first startup, `server.py` creates `data/config.json` (mode `0600`, with a PBKDF2-SHA256 PIN hash, cookie secret, camera `snapshot_token`, and dedicated `slicer_token`) and prints the generated 6-digit Admin PIN to `stderr`.
 
 2. Verify the fail-closed proxy gate:
 
@@ -265,6 +265,7 @@ Template files live in `examples/` (placeholder values containing `REPLACE_WITH_
 | `MUSZ_PREFIX` | URL mount prefix (default `/musz-print`; root `/` also works). |
 | `MUSZ_DATA_DIR` | Directory for SQLite WAL DB, uploads, previews, and snapshots. |
 | `MUSZ_CONFIG` | Path to `config.json` ([`examples/config.example.json`](examples/config.example.json)). |
+| `MUSZ_TRUST_CF_CONNECTING_IP` | Set to `1` only behind Cloudflare when `CF-Connecting-IP` should be trusted for rate limiting (default off). |
 | `MUSZ_DIRECT_DOWNLOAD_BASE` | Optional HTTPS origin URL for 5-minute HMAC-signed gzipped Admin downloads (`/dl/...`). |
 | `examples/bambu_cloud.example.json` | Read-only Bambu Cloud MQTT / LAN mapping for [`deploy/musz-print-bambu.service`](deploy/musz-print-bambu.service). |
 | `examples/formlabs_cloud.example.json` | Read-only Formlabs Web API v1 mapping for [`deploy/musz-print-formlabs.service`](deploy/musz-print-formlabs.service). |
@@ -307,3 +308,7 @@ python3 -m unittest discover -s tests -v
 - [`CONTRACT.md`](CONTRACT.md) — URL prefix contract, schema enums, REST API reference, and brand tokens.
 - [`designs/README.md`](designs/README.md) — printable FDM `.3mf` and SLA `.stl` model catalog & print settings.
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — SIL OFL 1.1 font licenses, BambuStudio profile provenance, and `mushenzhen` brand asset attribution (`视觉素材来源：mushenzhen`).
+
+## License
+
+Code in this repository is licensed under the [MIT License](LICENSE). Third-party fonts, BambuStudio profiles, and `mushenzhen` brand assets follow the terms documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

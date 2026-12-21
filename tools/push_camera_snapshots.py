@@ -53,7 +53,7 @@ SSLIP_HOST_RE = re.compile(r"^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.sslip\.io
 REDISCOVERY_COOLDOWN_SEC = 300.0
 JPEG_MAGIC = b"\xff\xd8\xff"
 JPEG_EOI = b"\xff\xd9"
-MAX_FRAME_BYTES = 4 * 1024 * 1024
+MAX_FRAME_BYTES = 1 * 1024 * 1024
 
 LOG = logging.getLogger("push-camera-snapshots")
 
@@ -89,6 +89,20 @@ def _redact_secret(text: str, secret: str) -> str:
     if quoted and quoted != secret:
         out = out.replace(quoted, "<REDACTED>")
     return out
+
+
+def _verify_tls_peer_serial(tls_sock: Any, expected_serial: str) -> None:
+    """Verify the LAN printer's self-signed TLS certificate matches expected_serial before auth."""
+    serial = expected_serial.strip()
+    if not serial:
+        return
+    getpeercert = getattr(tls_sock, "getpeercert", None)
+    der = getpeercert(binary_form=True) if callable(getpeercert) else None
+    if not isinstance(der, (bytes, bytearray)) or not der:
+        raise RuntimeError("Bambu LAN peer did not present a TLS certificate.")
+    serial_bytes = serial.encode("ascii", errors="ignore").upper()
+    if not serial_bytes or serial_bytes not in bytes(der).upper():
+        raise RuntimeError(f"Bambu LAN peer TLS certificate does not match serial {serial}.")
 
 
 def read_bambu_cert_serials(ip: str, *, port: int = 8883, timeout: float = 2.0) -> set[str]:
@@ -144,6 +158,7 @@ def query_bambu_rtsp_url(
         with socket.create_connection((ip, port), timeout=timeout) as raw:
             raw.settimeout(timeout)
             with ctx.wrap_socket(raw, server_hostname=ip) as tls:
+                _verify_tls_peer_serial(tls, serial)
                 vh = _mqtt_str("MQTT") + b"\x04\xc2\x00\x3c"
                 pl = _mqtt_str(f"camchk-{serial[-6:]}") + _mqtt_str("bblp") + _mqtt_str(access_code)
                 tls.sendall(b"\x10" + _mqtt_varlen(len(vh) + len(pl)) + vh + pl)
@@ -182,7 +197,7 @@ def query_bambu_rtsp_url(
                         search_from = idx + 9
                     if len(buf) > 512 * 1024:
                         del buf[:-65536]
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     return None
 
@@ -331,7 +346,14 @@ def read_tls6000_jpeg_frame(sock: socket.socket) -> bytes:
     return payload
 
 
-def grab_frame_tls6000(ip: str, access_code: str, *, port: int = 6000, timeout: int = 12) -> bytes:
+def grab_frame_tls6000(
+    ip: str,
+    access_code: str,
+    *,
+    port: int = 6000,
+    timeout: int = 12,
+    expected_serial: str = "",
+) -> bytes:
     """Capture one JPEG snapshot directly over Bambu LAN TLS port 6000 (pure stdlib)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
@@ -340,6 +362,7 @@ def grab_frame_tls6000(ip: str, access_code: str, *, port: int = 6000, timeout: 
     try:
         raw_sock.settimeout(timeout)
         with ctx.wrap_socket(raw_sock, server_hostname=ip) as tls_sock:
+            _verify_tls_peer_serial(tls_sock, expected_serial)
             tls_sock.sendall(build_tls6000_auth_packet(access_code))
             return read_tls6000_jpeg_frame(tls_sock)
     finally:
@@ -423,7 +446,7 @@ def grab_frame_http_url(
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         data = resp.read(MAX_FRAME_BYTES + 1)
     if len(data) > MAX_FRAME_BYTES:
-        raise RuntimeError("HTTP snapshot exceeded 4 MB limit.")
+        raise RuntimeError(f"HTTP snapshot exceeded {MAX_FRAME_BYTES // (1024 * 1024)} MB limit.")
     if not (data.startswith(JPEG_MAGIC) or data.startswith(b"\x89PNG\r\n\x1a\n")):
         raise RuntimeError("HTTP snapshot is neither JPEG nor PNG.")
     return data
@@ -436,10 +459,13 @@ def grab_frame_jpeg(
     protocol: str = "auto",
     ffmpeg_bin: str = "ffmpeg",
     timeout: int = 20,
+    expected_serial: str = "",
 ) -> bytes:
     """Capture one JPEG frame using the selected protocol (with auto fallback rtsps -> tls6000)."""
     if protocol == "tls6000":
-        return grab_frame_tls6000(ip, access_code, timeout=min(timeout, 15))
+        return grab_frame_tls6000(
+            ip, access_code, timeout=min(timeout, 15), expected_serial=expected_serial
+        )
     if protocol == "rtsps":
         return grab_frame_rtsps(ip, access_code, ffmpeg_bin=ffmpeg_bin, timeout=timeout)
     # auto: try official X2D RTSPS (port 322) first, then pure-stdlib TLS port 6000
@@ -449,7 +475,9 @@ def grab_frame_jpeg(
     except Exception as exc:
         errors.append(f"rtsps: {exc}")
     try:
-        return grab_frame_tls6000(ip, access_code, timeout=min(timeout, 12))
+        return grab_frame_tls6000(
+            ip, access_code, timeout=min(timeout, 12), expected_serial=expected_serial
+        )
     except Exception as exc:
         errors.append(f"tls6000: {exc}")
     raise RuntimeError("; ".join(errors))
@@ -798,6 +826,7 @@ def run_once(
                     protocol=proto,
                     ffmpeg_bin=ffmpeg_bin,
                     timeout=ffmpeg_timeout,
+                    expected_serial=expected_serial,
                 )
             res = push_snapshot(
                 base_url,

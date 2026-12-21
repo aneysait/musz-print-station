@@ -149,6 +149,9 @@ class PrintStationServerTests(unittest.TestCase):
                 static_dir=self.static_dir,
             )
         assert self.admin_pin is not None
+        # Fresh DB generates a random 4-digit station code; pin to "4829" for deterministic legacy tests.
+        self.initial_station_code = self.httpd.db.get_settings(include_secret=True)["station_code"]
+        self.httpd.db.update_settings({"station_code": "4829"})
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
@@ -1200,8 +1203,20 @@ class PrintStationServerTests(unittest.TestCase):
             "PATCH", f"/api/admin/printers/{printer_id}",
             json_body={"status": "free"}, headers=headers,
         )
-        self.assertEqual(st, 200, raw)
-        self.assertIsNone(json.loads(raw)["printer"]["active_job_id"])
+        # Setting a printer to free while a linked job is still active must fail (409)
+        self.assertEqual(st, 409, raw)
+        # Resolve the stale job first, then freeing the printer succeeds
+        st_res, _, raw_res = self.request(
+            "POST", f"/api/admin/jobs/{stale['id']}/status",
+            json_body={"status": "failed"}, headers=headers,
+        )
+        self.assertEqual(st_res, 200, raw_res)
+        st_free, _, raw_free = self.request(
+            "PATCH", f"/api/admin/printers/{printer_id}",
+            json_body={"status": "free"}, headers=headers,
+        )
+        self.assertEqual(st_free, 200, raw_free)
+        self.assertIsNone(json.loads(raw_free)["printer"]["active_job_id"])
 
     def test_admin_auth_cookie_flags_logout_and_rate_limits(self) -> None:
         # Unauthenticated admin state -> 401
@@ -1400,22 +1415,37 @@ class PrintStationServerTests(unittest.TestCase):
         )
         self.assertEqual(st, 403)
 
-        # 7-day auto-purge removes old uploaded file while keeping job row intact
+        # 7-day auto-purge NEVER deletes files for active (queued/printing/ready) jobs
         old_ts = format_iso(utc_now() - timedelta(days=10))
         with self.httpd.db._write_lock:
             conn = self.httpd.db._connect()
             conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (old_ts, job_id))
 
+        self.assertEqual(self.httpd.db.purge_old_uploads(max_age_days=7), 0)
+        self.assertEqual(len(list((self.data_dir / "uploads").iterdir())), 1)
+
+        # Once archived and aged > 7 days, purge removes uploaded file while keeping job row intact
+        self.httpd.db.update_job_status(job_id, "cancelled")
+        with self.httpd.db._write_lock:
+            conn = self.httpd.db._connect()
+            conn.execute(
+                "UPDATE jobs SET completed_at = ?, updated_at = ? WHERE id = ?",
+                (old_ts, old_ts, job_id),
+            )
+
+        # If os.unlink raises OSError, DB path references must be preserved
+        with patch("os.unlink", side_effect=OSError("busy")):
+            self.assertEqual(self.httpd.db.purge_old_uploads(max_age_days=7), 0)
+        self.assertIsNotNone(self.httpd.db.get_job_file_info(job_id))
+
         removed = self.httpd.db.purge_old_uploads(max_age_days=7)
         self.assertEqual(removed, 1)
         self.assertEqual(list((self.data_dir / "uploads").iterdir()), [])
 
-        st, _, raw_state_after = self.request("GET", "/api/state")
-        active = json.loads(raw_state_after)["jobs"]["active"]
-        self.assertEqual(len(active), 1)
-        self.assertEqual(active[0]["id"], job_id)
-        self.assertEqual(active[0]["file_name"], "mount.3mf")
-        self.assertFalse(active[0]["has_file"])
+        admin_hist = self.httpd.db.get_admin_history(status="cancelled")["jobs"]
+        purged_row = next(j for j in admin_hist if j["id"] == job_id)
+        self.assertEqual(purged_row["file_name"], "mount.3mf")
+        self.assertFalse(purged_row["has_file"])
 
         # Attempting to download purged file returns 404
         st, _, _ = self.request(
@@ -1841,7 +1871,9 @@ class PrintStationServerTests(unittest.TestCase):
 
     def test_stl_upload_preflight_and_slicer_worker_api_contract(self) -> None:
         cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
-        token = cfg["snapshot_token"]
+        snap_token = cfg["snapshot_token"]
+        token = cfg["slicer_token"]
+        self.assertNotEqual(snap_token, token)
 
         # Upload a real binary FDM STL (80x60x40 mm box)
         stl_bytes = build_binary_stl(_box_triangles(0.0, 0.0, 0.0, 80.0, 60.0, 40.0))
@@ -1885,12 +1917,13 @@ class PrintStationServerTests(unittest.TestCase):
             },
             files=[("file", "lens.stl", stl_bytes, "application/octet-stream")],
         )
-        st_sla, _, _ = self.request(
+        st_sla, _, raw_sla = self.request(
             "POST", "/api/jobs", body=body_sla, headers={"Content-Type": ct_sla}, client_ip="198.51.100.88"
         )
         self.assertEqual(st_sla, 201)
+        sla_job_id = json.loads(raw_sla)["job"]["id"]
 
-        # Unauthenticated slicer & sliced download requests -> 401
+        # Unauthenticated AND camera snapshot_token requests on slicer routes -> 401
         for method, path in (
             ("GET", "/api/admin/slicer/pending"),
             ("GET", f"/api/admin/slicer/jobs/{job_id}/file"),
@@ -1899,10 +1932,27 @@ class PrintStationServerTests(unittest.TestCase):
         ):
             st_u, _, _ = self.request(method, path)
             self.assertEqual(st_u, 401, path)
+            st_snap, _, _ = self.request(method, path, headers={"X-Snapshot-Token": snap_token})
+            self.assertEqual(st_snap, 401, path)
 
-        # X-Snapshot-Token fetches pending list -> contains only the FDM unsliced job
+        # Dedicated slicer_token cannot push camera snapshots -> 401
+        st_cam_rej, _, _ = self.request(
+            "POST",
+            "/api/admin/printers/01-amber/snapshot",
+            body=b"\xff\xd8\xff\xe0\x00\x10JFIF",
+            headers={"Content-Type": "image/jpeg", "X-Snapshot-Token": token},
+        )
+        self.assertEqual(st_cam_rej, 401)
+
+        # Slicer token cannot access non-FDM (SLA) job files -> 409
+        st_sla_rej, _, _ = self.request(
+            "GET", f"/api/admin/slicer/jobs/{sla_job_id}/file", headers={"X-Slicer-Token": token}
+        )
+        self.assertEqual(st_sla_rej, 409)
+
+        # X-Slicer-Token fetches pending list -> contains only the FDM unsliced job
         st_p, _, raw_p = self.request(
-            "GET", "/api/admin/slicer/pending", headers={"X-Snapshot-Token": token}
+            "GET", "/api/admin/slicer/pending", headers={"X-Slicer-Token": token}
         )
         self.assertEqual(st_p, 200, raw_p)
         pending = json.loads(raw_p)["jobs"]
@@ -1934,9 +1984,9 @@ class PrintStationServerTests(unittest.TestCase):
             },
         )
 
-        # X-Snapshot-Token streams original STL bytes
+        # X-Slicer-Token streams original STL bytes
         st_f, _, raw_f = self.request(
-            "GET", f"/api/admin/slicer/jobs/{job_id}/file", headers={"X-Snapshot-Token": token}
+            "GET", f"/api/admin/slicer/jobs/{job_id}/file", headers={"X-Slicer-Token": token}
         )
         self.assertEqual(st_f, 200)
         self.assertEqual(raw_f, stl_bytes)
@@ -1972,7 +2022,7 @@ class PrintStationServerTests(unittest.TestCase):
             "POST",
             f"/api/admin/slicer/jobs/{job_id}/result",
             body=body_bad_png,
-            headers={"Content-Type": ct_bad_png, "X-Snapshot-Token": token},
+            headers={"Content-Type": ct_bad_png, "X-Slicer-Token": token},
         )
         self.assertEqual(st_bp, 400)
 
@@ -1988,7 +2038,7 @@ class PrintStationServerTests(unittest.TestCase):
             "POST",
             f"/api/admin/slicer/jobs/{job_id}/result",
             body=body_res,
-            headers={"Content-Type": ct_res, "X-Snapshot-Token": token},
+            headers={"Content-Type": ct_res, "X-Slicer-Token": token},
         )
         self.assertEqual(st_r, 200, raw_r)
         res_data = json.loads(raw_r)
@@ -2007,14 +2057,14 @@ class PrintStationServerTests(unittest.TestCase):
 
         # Pending queue should now be empty!
         st_p2, _, raw_p2 = self.request(
-            "GET", "/api/admin/slicer/pending", headers={"X-Snapshot-Token": token}
+            "GET", "/api/admin/slicer/pending", headers={"X-Slicer-Token": token}
         )
         self.assertEqual(st_p2, 200)
         self.assertEqual(json.loads(raw_p2)["jobs"], [])
 
-        # /api/admin/jobs/<id>/sliced is strictly admin-cookie gated (snapshot token alone -> 401)
+        # /api/admin/jobs/<id>/sliced is strictly admin-cookie gated (slicer token alone -> 401)
         st_tok_dl, _, _ = self.request(
-            "GET", f"/api/admin/jobs/{job_id}/sliced", headers={"X-Snapshot-Token": token}
+            "GET", f"/api/admin/jobs/{job_id}/sliced", headers={"X-Slicer-Token": token}
         )
         self.assertEqual(st_tok_dl, 401)
 
@@ -2062,6 +2112,237 @@ class PrintStationServerTests(unittest.TestCase):
         # 3. HTML script serializer never emits bare NaN/Infinity
         safe_html_json = srv.serialize_json_for_html_script({"bad": float("nan"), "inf": float("inf"), "ok": 1.5})
         self.assertEqual(json.loads(safe_html_json), {"bad": None, "inf": None, "ok": 1.5})
+
+    def test_privacy_redaction_sticky_hidden_snapshot_and_archived_previews(self) -> None:
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        snap_token = cfg["snapshot_token"]
+        cookie, _ = self.login_admin()
+
+        # 1. Public /api/state redacts job contact and notes while admin state keeps them (#8)
+        stl_bytes = build_binary_stl(_box_triangles(0.0, 0.0, 0.0, 25.0, 25.0, 15.0))
+        ct, body = encode_multipart(
+            fields={
+                "track": "fdm",
+                "maker_name": "SecretMaker",
+                "contact": "wechat_private_999",
+                "part_name": "Confidential Housing",
+                "material": "Black",
+                "time_bucket": "<1h",
+                "delivery_mode": "upload",
+                "notes": "Private prototype note do not publish",
+            },
+            files=[("file", "secret.stl", stl_bytes, "application/octet-stream")],
+        )
+        st, _, raw = self.request("POST", "/api/jobs", body=body, headers={"Content-Type": ct})
+        self.assertEqual(st, 201, raw)
+        job_id = json.loads(raw)["job"]["id"]
+
+        st_pub, _, raw_pub = self.request("GET", "/api/state")
+        self.assertEqual(st_pub, 200)
+        self.assertNotIn("wechat_private_999", raw_pub.decode("utf-8"))
+        self.assertNotIn("Private prototype note", raw_pub.decode("utf-8"))
+        pub_job = next(j for j in json.loads(raw_pub)["jobs"]["queued_fdm"] if j["id"] == job_id)
+        self.assertNotIn("contact", pub_job)
+        self.assertNotIn("notes", pub_job)
+
+        st_adm, _, raw_adm = self.request("GET", "/api/admin/state", headers={"Cookie": cookie})
+        self.assertEqual(st_adm, 200)
+        adm_job = next(j for j in json.loads(raw_adm)["jobs"]["queued_fdm"] if j["id"] == job_id)
+        self.assertEqual(adm_job["contact"], "wechat_private_999")
+        self.assertEqual(adm_job["notes"], "Private prototype note do not publish")
+
+        # 2. Sticky hidden snapshot stays masked after public_hidden job finishes until plate cleared (#9)
+        self.confirm_plate_clear(cookie, "01-amber")
+        job_code = json.loads(raw)["job"]["code"]
+        self.httpd.db.set_job_flags(job_id, public_hidden=True)
+        self.httpd.db.start_job(job_id, printer_id="01-amber")
+        tel_cache: dict[str, Any] = {}
+        _apply_telemetry_to_db(
+            self.httpd.db.db_path,
+            "01-amber",
+            {"gcode_state": "RUNNING", "subtask_name": f"{job_code}_secret.3mf"},
+            tel_cache,
+        )
+        jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        st_up, _, _ = self.request(
+            "POST",
+            "/api/admin/printers/01-amber/snapshot",
+            body=jpg,
+            headers={"Content-Type": "image/jpeg", "X-Snapshot-Token": snap_token},
+        )
+        self.assertEqual(st_up, 200)
+        self.assertEqual(self.request("GET", "/api/printers/01-amber/snapshot")[0], 404)
+
+        # Complete hidden job to ready (bed still has hidden part -> done_clear_bed)
+        _apply_telemetry_to_db(
+            self.httpd.db.db_path,
+            "01-amber",
+            {"gcode_state": "FINISH", "subtask_name": f"{job_code}_secret.3mf"},
+            tel_cache,
+        )
+        self.httpd.db.update_job_status(job_id, "ready")
+        st_after, _, raw_after = self.request("GET", "/api/state")
+        self.assertEqual(st_after, 200)
+        amber_pub = next(p for p in json.loads(raw_after)["printers"] if p["id"] == "01-amber")
+        self.assertFalse(amber_pub["has_snapshot"])
+        self.assertIsNone(amber_pub["active_maker"])
+        self.assertEqual(self.request("GET", "/api/printers/01-amber/snapshot")[0], 404)
+        # Admin can still inspect the snapshot
+        self.assertEqual(
+            self.request("GET", "/api/printers/01-amber/snapshot", headers={"Cookie": cookie})[0],
+            200,
+        )
+
+        # Confirm plate clear + new snapshot unmasks the printer camera
+        self.confirm_plate_clear(cookie, "01-amber")
+        st_up2, _, _ = self.request(
+            "POST",
+            "/api/admin/printers/01-amber/snapshot",
+            body=jpg,
+            headers={"Content-Type": "image/jpeg", "X-Snapshot-Token": snap_token},
+        )
+        self.assertEqual(st_up2, 200)
+        self.assertEqual(self.request("GET", "/api/printers/01-amber/snapshot")[0], 200)
+
+        # 3. Archived jobs block public /api/jobs/<id>/file (#11) and corrupt STL returns 422 instead of raw bytes
+        self.httpd.db.set_job_flags(job_id, public_hidden=False)
+        self.assertEqual(self.request("GET", f"/api/jobs/{job_id}/file")[0], 200)
+        self.httpd.db.update_job_status(job_id, "picked_up")
+        self.assertEqual(self.request("GET", f"/api/jobs/{job_id}/file")[0], 404)
+        self.assertEqual(
+            self.request("GET", f"/api/jobs/{job_id}/file", headers={"Cookie": cookie})[0],
+            200,
+        )
+
+        # Corrupt STL returns 422 on /api/jobs/<id>/file (never raw undecimated bytes)
+        ct_bad, body_bad = encode_multipart(
+            fields={
+                "track": "fdm",
+                "maker_name": "BadMesh",
+                "contact": "@bad",
+                "part_name": "Corrupt",
+                "material": "PLA",
+                "time_bucket": "<1h",
+                "delivery_mode": "upload",
+            },
+            files=[("file", "corrupt.stl", b"NOT_AN_STL_AT_ALL_123456", "application/octet-stream")],
+        )
+        st_c, _, raw_c = self.request("POST", "/api/jobs", body=body_bad, headers={"Content-Type": ct_bad})
+        self.assertEqual(st_c, 201)
+        bad_id = json.loads(raw_c)["job"]["id"]
+        self.assertEqual(self.request("GET", f"/api/jobs/{bad_id}/file")[0], 422)
+
+    def test_sla_active_guards_secondary_code_any_resin_non_hardware_and_station_code(self) -> None:
+        import db as db_mod
+
+        # 1. Fresh DB generates random 4-digit code & rejects require_station_code=True when code is empty (#42)
+        self.assertRegex(self.initial_station_code, r"^\d{4}$")
+        cookie, _ = self.login_admin()
+        st_empty, _, _ = self.request(
+            "PATCH",
+            "/api/admin/settings",
+            json_body={"require_station_code": True, "station_code": ""},
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(st_empty, 400)
+
+        # 2. bucket_for_minutes supports 3-6h tier when daytime cap is 6h (#38)
+        self.assertEqual(db_mod.bucket_for_minutes(240, 360), "3-6h")
+        self.assertEqual(db_mod.bucket_for_minutes(400, 360), "overnight")
+
+        # 3. non_hardware jobs cannot be started, batched, or queued for slicer (#33)
+        j_fdm, _ = self.httpd.db.create_job(
+            track="fdm", maker_name="N", contact="@n", part_name="Art",
+            material="PLA", time_bucket="<1h", delivery_mode="usb",
+        )
+        self.httpd.db.set_job_flags(j_fdm["id"], non_hardware=True)
+        self.assertFalse(self.httpd.db.is_job_slicer_eligible(j_fdm["id"]))
+        with self.assertRaises(db_mod.DBError):
+            self.httpd.db.start_job(j_fdm["id"], printer_id="01-amber")
+
+        j_sla_nh, _ = self.httpd.db.create_job(
+            track="sla", maker_name="N2", contact="@n2", part_name="Art SLA",
+            material="Clear V4", time_bucket="<1h", delivery_mode="usb",
+        )
+        self.httpd.db.set_job_flags(j_sla_nh["id"], non_hardware=True)
+        with self.assertRaises(db_mod.DBError):
+            self.httpd.db.create_batch(
+                printer_id="04-ruby", resin="Clear V4", job_ids=[j_sla_nh["id"]], est_minutes=60
+            )
+
+        # 4. SLA create_batch with "Any" preserves physical printer material (#25) and blocks active Formlabs run (#23)
+        self.httpd.db.update_printer("04-ruby", {"material": "Alpha Clear V1"})
+        self.confirm_plate_clear(cookie, "04-ruby")
+        j_sla1, _ = self.httpd.db.create_job(
+            track="sla", maker_name="S1", contact="@s1", part_name="Lens A",
+            material="Any", time_bucket="<1h", delivery_mode="usb",
+        )
+        j_sla2, _ = self.httpd.db.create_job(
+            track="sla", maker_name="S2", contact="@s2", part_name="Lens B",
+            material="Any", time_bucket="<1h", delivery_mode="usb",
+        )
+        batch_res = self.httpd.db.create_batch(
+            printer_id="04-ruby", resin="Any", job_ids=[j_sla1["id"], j_sla2["id"]], est_minutes=90
+        )
+        batch = batch_res["batch"]
+        ruby_after = next(p for p in self.httpd.db.get_public_state()["printers"] if p["id"] == "04-ruby")
+        self.assertEqual(ruby_after["material"], "Alpha Clear V1")
+        self.assertEqual(batch["resin"], "Alpha Clear V1")
+        self.httpd.db.transition_batch_stage(batch["id"], "printing")
+
+        # Simulate live Formlabs run containing BOTH batch + standalone secondary job codes
+        j_sla_multi2, _ = self.httpd.db.create_job(
+            track="sla", maker_name="S3", contact="@s3", part_name="Lens C",
+            material="Alpha Clear V1", time_bucket="<1h", delivery_mode="usb",
+        )
+        now_iso = format_iso(utc_now())
+        tel = json.dumps({
+            "source": "formlabs_cloud",
+            "printer_status": "printing",
+            "job_code": j_sla1["code"],
+            "job_codes": [j_sla1["code"], j_sla_multi2["code"]],
+            "part_names": [f"{j_sla1['code']}_a.stl", f"{j_sla_multi2['code']}_c.stl"],
+            "updated_at": now_iso,
+        })
+        self.httpd.db._connect().execute(
+            "UPDATE printers SET telemetry_json = ?, telemetry_updated_at = ? WHERE id = '04-ruby'",
+            (tel, now_iso),
+        )
+        with self.assertRaises(db_mod.DBError) as ctx_b:
+            self.httpd.db.transition_batch_stage(batch["id"], "completed")
+        self.assertEqual(ctx_b.exception.status_code, 409)
+
+        # Secondary job code (#24) also triggers active run conflict check on manual job completion
+        with self.assertRaises(db_mod.DBError) as ctx_j2:
+            self.httpd.db.update_job_status(j_sla_multi2["id"], "ready", manual_completion=True)
+        self.assertEqual(ctx_j2.exception.status_code, 409)
+
+        # 5. CF-Connecting-IP ignored by default unless MUSZ_TRUST_CF_CONNECTING_IP=1 (#13)
+        st_cf1, _, _ = self.request(
+            "GET", "/api/health", headers={"CF-Connecting-IP": "203.0.113.55"}
+        )
+        self.assertEqual(st_cf1, 200)
+        # Verify rate-limit key ignores spoofed CF-Connecting-IP when env unset
+        for idx in range(7):
+            st_rl, _, _ = self.request(
+                "POST",
+                "/api/jobs",
+                json_body={
+                    "track": "fdm",
+                    "maker_name": f"Spam{idx}",
+                    "contact": "@s",
+                    "part_name": f"P{idx}",
+                    "material": "PLA",
+                    "time_bucket": "<1h",
+                    "delivery_mode": "usb",
+                },
+                headers={"CF-Connecting-IP": f"203.0.113.{10 + idx}"},
+                client_ip="198.51.100.201",
+            )
+            if idx < 6:
+                self.assertEqual(st_rl, 201)
+            else:
+                self.assertEqual(st_rl, 429)
 
 
 if __name__ == "__main__":

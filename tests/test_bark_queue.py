@@ -74,6 +74,26 @@ class BarkQueueTests(unittest.TestCase):
             self.assertEqual(payload["device_key"], "fixture-key")
             self.assertEqual(payload["body"], "Queue body")
 
+    def test_non_hardware_jobs_are_excluded_from_queue_and_alerts(self) -> None:
+        self.db.execute("ALTER TABLE jobs ADD COLUMN non_hardware INTEGER NOT NULL DEFAULT 0")
+        self.db.commit()
+        state = check_queue(self.database, self.checkpoint, None, self.send)
+        self.send.reset_mock()
+
+        # Inserting a non_hardware job triggers zero Bark push and stays out of waiting list
+        self.db.execute("INSERT INTO jobs VALUES (4, 'SZ-004', 'fdm', 'queued', NULL, 1)")
+        self.db.commit()
+        state2 = check_queue(self.database, self.checkpoint, state, self.send)
+        self.assertEqual(state2, state)
+        self.send.assert_not_called()
+
+        # Subsequent hardware job still alerts cleanly without including SZ-004
+        self.db.execute("INSERT INTO jobs VALUES (5, 'SZ-005', 'fdm', 'queued', NULL, 0)")
+        self.db.commit()
+        state3 = check_queue(self.database, self.checkpoint, state2, self.send)
+        self.assertEqual(state3.waiting, ("SZ-001", "SZ-005"))
+        self.send.assert_called_once_with("New print · SZ-005", "FDM submission\n2 waiting · SZ-001, SZ-005")
+
 
 if __name__ == "__main__":
     unittest.main()

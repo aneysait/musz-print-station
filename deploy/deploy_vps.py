@@ -60,14 +60,6 @@ EXCLUDE_NAMES = frozenset({
     "IBMPlexSansSC-SemiBold.woff2",
 })
 
-LOADED_MATERIALS = {
-    "01-amber": "Green, Blue, Black, White",
-    "02-cobalt": "Purple, Blue, Yellow, White",
-    "03-jade": "Green, Purple, Black, Yellow",
-    "04-ruby": "Alpha Clear V1",
-    "05-quartz": "Alpha Grey V1",
-}
-
 
 def build_release_tarball(project_root: Path) -> tuple[bytes, list[str]]:
     buf = io.BytesIO()
@@ -139,6 +131,7 @@ def build_config_from_local_pin() -> dict[str, object]:
         "pin_iterations": PBKDF2_ITERATIONS,
         "cookie_secret": secrets.token_hex(32),
         "snapshot_token": secrets.token_hex(24),
+        "slicer_token": secrets.token_hex(24),
         "secure_cookies": True,
     }
 
@@ -215,6 +208,7 @@ def build_caddyfile(domain: str) -> str:
         "    encode zstd gzip\n"
         f"    reverse_proxy 127.0.0.1:{APP_PORT} {{\n"
         "        header_up Host {upstream_hostport}\n"
+        "        header_up -CF-Connecting-IP\n"
         "    }\n"
         "}\n"
     )
@@ -240,31 +234,45 @@ def remote_secret_status(host: str, identity: str | None) -> tuple[bool, bool]:
     return ("CONFIG_OK" in lines, "PROXY_OK" in lines)
 
 
-def deploy(host: str, domain: str, identity: str | None, skip_bootstrap: bool) -> None:
+def deploy(
+    host: str,
+    domain: str,
+    identity: str | None,
+    skip_bootstrap: bool,
+    *,
+    manage_firewall: bool = False,
+) -> None:
     expected_js, expected_css = detect_expected_assets()
     print(f"[1/6] Packaging project from {PROJECT_ROOT} ({expected_js}, {expected_css}) ...")
     tar_bytes, packed = build_release_tarball(PROJECT_ROOT)
     print(f"      Packed {len(packed)} files ({len(tar_bytes):,} bytes gzip).")
 
     if not skip_bootstrap:
-        print(f"[2/6] Bootstrapping Ubuntu packages (caddy, ufw, python3) and user '{APP_USER}' ...")
+        fw_note = ", ufw" if manage_firewall else ""
+        print(f"[2/6] Bootstrapping Ubuntu packages (caddy{fw_note}, python3) and user '{APP_USER}' ...")
+        fw_pkg = " ufw" if manage_firewall else ""
+        fw_block = (
+            "ufw allow 22/tcp >/dev/null\n"
+            "ufw allow 80/tcp >/dev/null\n"
+            "ufw allow 443/tcp >/dev/null\n"
+            "ufw --force enable >/dev/null\n"
+            if manage_firewall
+            else ""
+        )
         bootstrap_sh = f"""
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq python3 caddy ufw ca-certificates curl
+apt-get install -y -qq python3 caddy{fw_pkg} ca-certificates curl
 id -u {APP_USER} >/dev/null 2>&1 || useradd --system --create-home --home-dir {APP_HOME} --shell /bin/bash {APP_USER}
-install -d -m 0700 -o {APP_USER} -g {APP_USER} {APP_DIR} {APP_DIR}/data {CONFIG_DIR}
-# Allow SSH key login for {APP_USER} using root's authorized_keys (for bambu_relay.py SSH push)
-if [ -f /root/.ssh/authorized_keys ]; then
+install -d -m 0750 -o root -g {APP_USER} {APP_DIR}
+install -d -m 0700 -o {APP_USER} -g {APP_USER} {APP_DIR}/data {CONFIG_DIR}
+# Seed {APP_USER}'s authorized_keys only if absent (preserve existing restricted relay keys)
+if [ -f /root/.ssh/authorized_keys ] && [ ! -s {APP_HOME}/.ssh/authorized_keys ]; then
   install -d -m 0700 -o {APP_USER} -g {APP_USER} {APP_HOME}/.ssh
   install -m 0600 -o {APP_USER} -g {APP_USER} /root/.ssh/authorized_keys {APP_HOME}/.ssh/authorized_keys
 fi
-ufw allow 22/tcp >/dev/null
-ufw allow 80/tcp >/dev/null
-ufw allow 443/tcp >/dev/null
-ufw --force enable >/dev/null
-echo "BOOTSTRAP_OK"
+{fw_block}echo "BOOTSTRAP_OK"
 """
         res = ssh_run(host, "bash -s", identity=identity, stdin_bytes=bootstrap_sh.encode("utf-8"), timeout=240)
         print("     ", res.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
@@ -272,9 +280,17 @@ echo "BOOTSTRAP_OK"
         print("[2/6] Skipping OS bootstrap (--skip-bootstrap).")
 
     print(f"[3/6] Uploading application bundle to {host}:{APP_DIR} ...")
+    install_bundle_cmd = (
+        f"tar -xzf - -C {shlex.quote(APP_DIR)} && "
+        f"chown -R root:{APP_USER} {shlex.quote(APP_DIR)} && "
+        f"find {shlex.quote(APP_DIR)} -path {shlex.quote(APP_DIR + '/data')} -prune -o -type d -exec chmod 0750 {{}} + && "
+        f"find {shlex.quote(APP_DIR)} -path {shlex.quote(APP_DIR + '/data')} -prune -o -type f -exec chmod 0640 {{}} + && "
+        f"install -d -m 0700 -o {APP_USER} -g {APP_USER} {shlex.quote(APP_DIR + '/data')} && "
+        f"chown -R {APP_USER}:{APP_USER} {shlex.quote(APP_DIR + '/data')}"
+    )
     ssh_run(
         host,
-        f"tar -xzf - -C {shlex.quote(APP_DIR)} && chown -R {APP_USER}:{APP_USER} {shlex.quote(APP_DIR)}",
+        install_bundle_cmd,
         identity=identity,
         stdin_bytes=tar_bytes,
     )
@@ -293,9 +309,9 @@ echo "BOOTSTRAP_OK"
     if not has_remote_cfg:
         cfg_json = json.dumps(build_config_from_local_pin(), indent=2, sort_keys=True) + "\n"
 
-    secret_payload = json.dumps({"proxy_key": proxy_key, "config_json": cfg_json, "materials": LOADED_MATERIALS})
+    secret_payload = json.dumps({"proxy_key": proxy_key, "config_json": cfg_json})
     provision_py = f"""
-import json, os, pwd, sys
+import json, os, pwd, secrets, subprocess, sys
 from pathlib import Path
 
 data = json.load(sys.stdin)
@@ -311,20 +327,38 @@ cfg_path = Path({CONFIG_PATH!r})
 if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
     if not data.get("config_json"):
         raise RuntimeError("Missing config_json for initial provisioning.")
-    cfg_path.write_text(data["config_json"], encoding="utf-8")
-    os.chmod(cfg_path, 0o600)
-    os.chown(cfg_path, uid, gid)
+    tmp_cfg = cfg_path.with_suffix(".tmp")
+    fd = os.open(str(tmp_cfg), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data["config_json"])
+    os.chown(tmp_cfg, uid, gid)
+    os.replace(tmp_cfg, cfg_path)
     print("Wrote new config.json (matching local admin PIN).")
 else:
-    os.chmod(cfg_path, 0o600)
-    os.chown(cfg_path, uid, gid)
-    print("Preserved existing config.json.")
+    existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not str(existing.get("slicer_token") or "").strip():
+        existing["slicer_token"] = secrets.token_hex(24)
+        tmp_cfg = cfg_path.with_suffix(".tmp")
+        fd = os.open(str(tmp_cfg), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(existing, fh, indent=2, sort_keys=True)
+            fh.write("\\n")
+        os.chown(tmp_cfg, uid, gid)
+        os.replace(tmp_cfg, cfg_path)
+        print("Preserved existing config.json and added dedicated slicer_token.")
+    else:
+        os.chmod(cfg_path, 0o600)
+        os.chown(cfg_path, uid, gid)
+        print("Preserved existing config.json.")
 
 env_path = Path({PROXY_ENV_PATH!r})
 if data.get("proxy_key"):
-    env_path.write_text("MUSZ_PRINT_PROXY_KEY=" + data["proxy_key"] + "\\n", encoding="utf-8")
-    os.chmod(env_path, 0o600)
-    os.chown(env_path, uid, gid)
+    tmp_env = env_path.with_suffix(".tmp")
+    fd = os.open(str(tmp_env), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("MUSZ_PRINT_PROXY_KEY=" + data["proxy_key"] + "\\n")
+    os.chown(tmp_env, uid, gid)
+    os.replace(tmp_env, env_path)
     print("Provisioned mu-proxy.env (mode 0600).")
 elif env_path.is_file() and env_path.stat().st_size > 0:
     os.chmod(env_path, 0o600)
@@ -333,22 +367,19 @@ elif env_path.is_file() and env_path.stat().st_size > 0:
 else:
     raise RuntimeError("Missing remote mu-proxy.env and MUSZ_PRINT_PROXY_KEY not supplied.")
 
-# Ensure SQLite DB exists and loaded materials are set if empty
-sys.path.insert(0, {APP_DIR!r})
-import db as db_mod
-st_db = db_mod.PrintStationDB(Path({APP_DIR!r}) / "data")
-printers = {{p["id"]: p for p in st_db.get_public_state()["printers"]}}
-updated = []
-for pid, mat in data["materials"].items():
-    if pid in printers and not printers[pid].get("material"):
-        st_db.update_printer(pid, {{"material": mat}})
-        updated.append(pid)
-st_db.close()
-for root, dirs, files in os.walk(Path({APP_DIR!r}) / "data"):
-    os.chown(root, uid, gid)
-    for f in files:
-        os.chown(os.path.join(root, f), uid, gid)
-print("Seeded loaded materials on:", updated or "already set")
+# Initialize SQLite DB as unprivileged app user (never import app code as root)
+init_code = (
+    "import sys; from pathlib import Path; "
+    "sys.path.insert(0, " + repr({APP_DIR!r}) + "); "
+    "import db as db_mod; "
+    "st_db = db_mod.PrintStationDB(Path(" + repr({APP_DIR!r}) + ") / 'data'); "
+    "st_db.close()"
+)
+subprocess.run(
+    ["/usr/sbin/runuser", "-u", {APP_USER!r}, "--", "/usr/bin/python3", "-B", "-c", init_code],
+    check=True,
+)
+print("Initialized SQLite DB as", {APP_USER!r})
 """
     res_p = ssh_run(
         host,
@@ -360,7 +391,7 @@ print("Seeded loaded materials on:", updated or "already set")
         if line.strip():
             print("     ", line)
 
-    print(f"[5/6] Installing systemd unit and Caddy HTTPS for {domain} ...")
+    print(f"[5/6] Installing systemd unit and Caddy site config for {domain} ...")
     unit_b64 = base64.b64encode(build_systemd_unit().encode("utf-8")).decode("ascii")
     caddy_b64 = base64.b64encode(build_caddyfile(domain).encode("utf-8")).decode("ascii")
     install_sh = f"""
@@ -381,8 +412,31 @@ if systemctl is-enabled musz-print-formlabs.service >/dev/null 2>&1; then
   systemctl is-active musz-print-formlabs.service
 fi
 
-echo {shlex.quote(caddy_b64)} | base64 -d > /etc/caddy/Caddyfile
-chmod 0644 /etc/caddy/Caddyfile
+install -d -m 0755 /etc/caddy/conf.d
+SITE_FRAG=/etc/caddy/conf.d/musz-print-station.caddy
+STAGE_DIR=$(mktemp -d /tmp/musz-caddy-validate.XXXXXX)
+trap 'rm -rf "$STAGE_DIR"' EXIT
+echo {shlex.quote(caddy_b64)} | base64 -d > "$STAGE_DIR/musz-print-station.caddy"
+chmod 0644 "$STAGE_DIR/musz-print-station.caddy"
+if [ -f /etc/caddy/Caddyfile ]; then
+  cp /etc/caddy/Caddyfile "$STAGE_DIR/Caddyfile"
+else
+  : > "$STAGE_DIR/Caddyfile"
+fi
+if ! grep -Fq "import /etc/caddy/conf.d/*.caddy" "$STAGE_DIR/Caddyfile"; then
+  printf '\\nimport /etc/caddy/conf.d/*.caddy\\n' >> "$STAGE_DIR/Caddyfile"
+fi
+# Validate staged config without overwriting existing sites
+cp -f /etc/caddy/conf.d/*.caddy "$STAGE_DIR/" 2>/dev/null || true
+echo {shlex.quote(caddy_b64)} | base64 -d > "$STAGE_DIR/musz-print-station.caddy"
+sed "s|import /etc/caddy/conf.d/\\*.caddy|import $STAGE_DIR/*.caddy|g" "$STAGE_DIR/Caddyfile" > "$STAGE_DIR/Caddyfile.validate"
+caddy validate --config "$STAGE_DIR/Caddyfile.validate" >/dev/null
+mv "$STAGE_DIR/musz-print-station.caddy" "$SITE_FRAG"
+chmod 0644 "$SITE_FRAG"
+if [ ! -f /etc/caddy/Caddyfile ] || ! grep -Fq "import /etc/caddy/conf.d/*.caddy" /etc/caddy/Caddyfile; then
+  mv "$STAGE_DIR/Caddyfile" /etc/caddy/Caddyfile
+  chmod 0644 /etc/caddy/Caddyfile
+fi
 caddy validate --config /etc/caddy/Caddyfile >/dev/null
 systemctl enable caddy
 systemctl reload-or-restart caddy
@@ -423,9 +477,14 @@ def main() -> int:
     parser.add_argument("--host", required=True, help="SSH target, e.g. root@1.2.3.4")
     parser.add_argument("--domain", required=True, help="HTTPS domain for Caddy, e.g. 1-2-3-4.sslip.io")
     parser.add_argument("--identity", default=None, help="Optional SSH private key path (otherwise uses ~/.ssh/config)")
-    parser.add_argument("--skip-bootstrap", action="store_true", help="Skip apt/ufw/user setup on subsequent deploys")
+    parser.add_argument("--skip-bootstrap", action="store_true", help="Skip apt/user setup on subsequent deploys")
+    parser.add_argument(
+        "--manage-firewall",
+        action="store_true",
+        help="Install and enable UFW rules for ports 22/80/443 during bootstrap (opt-in).",
+    )
     args = parser.parse_args()
-    deploy(args.host, args.domain, args.identity, args.skip_bootstrap)
+    deploy(args.host, args.domain, args.identity, args.skip_bootstrap, manage_firewall=args.manage_firewall)
     return 0
 
 

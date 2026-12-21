@@ -2,7 +2,7 @@
 """
 Idempotent deployer for System 2: Headless Bambu Lab X2D Slicer Worker.
 
-- Reads MUSZ_PRINT_PROXY_KEY and snapshot_token directly from the Print Station
+- Reads MUSZ_PRINT_PROXY_KEY and slicer_token directly from the Print Station
   VPS (/home/musz/.config/musz-print-station/) via SSH and pipes them strictly
   over stdin into the worker host's ~/.config/musz-print-station/slicer.env
   (mode 0600). Secrets are NEVER logged, printed, or written to local disk.
@@ -170,7 +170,7 @@ def write_worker_file_b64(
 
 def fetch_slicer_env_from_vps(vps_host: str, identity: str | None = None) -> bytes:
     """
-    Read proxy key & snapshot_token directly from VPS into memory (never printed/logged).
+    Read proxy key & slicer_token directly from VPS into memory (never printed/logged).
     Returns UTF-8 bytes formatted for systemd EnvironmentFile (slicer.env).
     """
     extract_py = (
@@ -185,19 +185,19 @@ def fetch_slicer_env_from_vps(vps_host: str, identity: str | None = None) -> byt
         "        proxy_val = next((k.strip() for k in v.split(',') if k.strip()), '')\n"
         "        break\n"
         "cfg = json.loads((cfg_dir / 'config.json').read_text(encoding='utf-8'))\n"
-        "snap_val = str(cfg.get('snapshot_token') or '').strip()\n"
-        "if not proxy_val or not snap_val:\n"
-        "    sys.stderr.write('Missing proxy_key or snapshot_token on VPS.\\n')\n"
+        "slicer_val = str(cfg.get('slicer_token') or '').strip()\n"
+        "if not proxy_val or not slicer_val:\n"
+        "    sys.stderr.write('Missing proxy_key or slicer_token on VPS.\\n')\n"
         "    sys.exit(2)\n"
-        "if any(c in proxy_val + snap_val for c in ('\\n', '\\r')):\n"
+        "if any(c in proxy_val + slicer_val for c in ('\\n', '\\r')):\n"
         "    sys.stderr.write('Invalid control char in secret.\\n')\n"
         "    sys.exit(2)\n"
-        "sys.stdout.write(f'MUSZ_PRINT_PROXY_KEY={proxy_val}\\nMUSZ_SNAPSHOT_TOKEN={snap_val}\\n')\n"
+        "sys.stdout.write(f'MUSZ_PRINT_PROXY_KEY={proxy_val}\\nMUSZ_SLICER_TOKEN={slicer_val}\\n')\n"
     )
     proc = run_vps(vps_host, "/usr/bin/python3 -B -c " + shlex.quote(extract_py), identity=identity)
     env_bytes = proc.stdout
     lines = [ln for ln in env_bytes.decode("utf-8", errors="strict").splitlines() if ln.strip()]
-    if len(lines) != 2 or not lines[0].startswith("MUSZ_PRINT_PROXY_KEY=") or not lines[1].startswith("MUSZ_SNAPSHOT_TOKEN="):
+    if len(lines) != 2 or not lines[0].startswith("MUSZ_PRINT_PROXY_KEY=") or not lines[1].startswith("MUSZ_SLICER_TOKEN="):
         raise RuntimeError("Unexpected secret payload format returned by VPS.")
     return env_bytes
 
@@ -272,7 +272,7 @@ def deploy(
         )
         write_worker_file_b64(REMOTE_SLICER_ENV, env_bytes, "600", host=worker_host, identity=worker_identity)
         del env_bytes
-        print("      Synced MUSZ_PRINT_PROXY_KEY + MUSZ_SNAPSHOT_TOKEN from VPS -> worker slicer.env (0600).")
+        print("      Synced MUSZ_PRINT_PROXY_KEY + MUSZ_SLICER_TOKEN from VPS -> worker slicer.env (0600).")
 
     print("[4/6] Uploading slice_worker.py and flattening native Bambu Lab X2D profiles ...")
     run_worker_ssh(
@@ -305,29 +305,44 @@ def deploy(
     status = active.stdout.decode("utf-8", errors="replace").strip()
     print(f"      {SERVICE_NAME} status: {status}")
 
-    print("[6/6] Running live --once poll probe (via systemd user env, secrets never printed) ...")
+    print("[6/6] Running read-only authenticated GET /api/admin/slicer/pending probe ...")
+    probe_py = (
+        "import json, os, sys, urllib.request\n"
+        "url = os.environ['MUSZ_STATION_URL'].rstrip('/') + '/api/admin/slicer/pending'\n"
+        "tok = (os.environ.get('MUSZ_SLICER_TOKEN') or os.environ.get('MUSZ_SNAPSHOT_TOKEN') or '').strip()\n"
+        "pk = (os.environ.get('MUSZ_PRINT_PROXY_KEY') or '').strip()\n"
+        "if ',' in pk:\n"
+        "    pk = next((k.strip() for k in pk.split(',') if k.strip()), '')\n"
+        "headers = {'X-Slicer-Token': tok, 'User-Agent': 'musz-slice-probe/1.0'}\n"
+        "if pk:\n"
+        "    headers['X-Mu-Machines-Key'] = pk\n"
+        "req = urllib.request.Request(url, method='GET', headers=headers)\n"
+        "with urllib.request.urlopen(req, timeout=20) as resp:\n"
+        "    data = json.loads(resp.read().decode('utf-8', errors='replace'))\n"
+        "    if resp.status != 200 or not isinstance(data.get('jobs'), list):\n"
+        "        sys.exit(2)\n"
+        "    print(f'SLICER_ENDPOINT_OK pending={len(data[\"jobs\"])}')\n"
+    )
     probe = run_worker_ssh(
         "systemd-run --user --quiet --wait --pipe --collect "
         f'--property=EnvironmentFile="{REMOTE_SLICER_ENV}" '
         f'--property=Environment=MUSZ_STATION_URL={shlex.quote(station_url.rstrip("/"))} '
-        f'/usr/bin/python3 "{REMOTE_WORKER_PATH}" --once',
+        f"/usr/bin/python3 -B -c {shlex.quote(probe_py)}",
         host=worker_host,
         identity=worker_identity,
-        timeout=60,
+        timeout=45,
         check=False,
     )
     probe_out = (probe.stdout + probe.stderr).decode("utf-8", errors="replace").strip()
     for line in probe_out.splitlines():
         if line.strip():
             print(f"      {line.strip()}")
-    if probe.returncode == 0:
-        print("      Live VPS slicer endpoint poll OK!")
-    else:
-        print(
-            f"      NOTE: Live --once poll returned rc={probe.returncode} "
-            "(expected if System 1 /api/admin/slicer/pending is still deploying to VPS; "
-            f"{SERVICE_NAME} will auto-connect once live)."
+    if probe.returncode != 0:
+        raise RuntimeError(
+            f"Read-only slicer endpoint check failed (rc={probe.returncode}). "
+            "Verify VPS /api/admin/slicer/pending is reachable and slicer_token matches."
         )
+    print("      Live VPS slicer endpoint auth check OK!")
 
     print("\nDeploy complete.")
 

@@ -330,6 +330,49 @@ class TestCameraSnapshotPusher(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_max_frame_bytes_aligned_and_tls_peer_serial_verified_before_auth(self) -> None:
+        self.assertEqual(pcs.MAX_FRAME_BYTES, 1 * 1024 * 1024)
+
+        sent_bytes: list[bytes] = []
+
+        class _WrongCertTLS:
+            def __enter__(self) -> "_WrongCertTLS":
+                return self
+
+            def __exit__(self, *a: object) -> None:
+                pass
+
+            def getpeercert(self, binary_form: bool = False) -> bytes:
+                return b"CN=WRONG_SERIAL_999"
+
+            def sendall(self, data: bytes) -> None:
+                sent_bytes.append(data)
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+        class _FakeRawSock:
+            def __enter__(self) -> "_FakeRawSock":
+                return self
+
+            def __exit__(self, *a: object) -> None:
+                pass
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(pcs.socket, "create_connection", return_value=_FakeRawSock()), \
+             mock.patch.object(pcs.ssl.SSLContext, "wrap_socket", return_value=_WrongCertTLS()):
+            with self.assertRaises(RuntimeError):
+                pcs.grab_frame_tls6000("192.168.50.10", "SECRET_CODE", expected_serial="20P00A000000001")
+            self.assertEqual(sent_bytes, [])
+            rtsp = pcs.query_bambu_rtsp_url("192.168.50.10", "20P00A000000001", "SECRET_CODE")
+            self.assertIsNone(rtsp)
+            self.assertEqual(sent_bytes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -359,9 +360,9 @@ class TestMultipartAndEndToEndMockServer(unittest.TestCase):
                 def _check_auth(self) -> bool:
                     captured["headers"].append({
                         "proxy": self.headers.get("X-Mu-Machines-Key"),
-                        "snap": self.headers.get("X-Snapshot-Token"),
+                        "slicer": self.headers.get("X-Slicer-Token"),
                     })
-                    if self.headers.get("X-Mu-Machines-Key") != secret_proxy or self.headers.get("X-Snapshot-Token") != secret_snap:
+                    if self.headers.get("X-Mu-Machines-Key") != secret_proxy or self.headers.get("X-Slicer-Token") != secret_snap:
                         self.send_response(401)
                         self.end_headers()
                         return False
@@ -430,7 +431,7 @@ class TestMultipartAndEndToEndMockServer(unittest.TestCase):
                 rc = sw.main([
                     "--url", f"http://127.0.0.1:{port}/musz-print",
                     "--proxy-key", secret_proxy,
-                    "--snapshot-token", secret_snap,
+                    "--slicer-token", secret_snap,
                     "--slicer-cmd", str(fake_slicer),
                     "--slicer-root", str(root / "nonexistent_root"),
                     "--profiles-dir", str(profiles_dir),
@@ -450,7 +451,7 @@ class TestMultipartAndEndToEndMockServer(unittest.TestCase):
             self.assertEqual(len(captured["headers"]), 3)
             for h in captured["headers"]:
                 self.assertEqual(h["proxy"], secret_proxy)
-                self.assertEqual(h["snap"], secret_snap)
+                self.assertEqual(h["slicer"], secret_snap)
 
             # Assert uploaded preflight_json, sliced_file (.3mf), and preview_png
             pf = json.loads(captured["result_fields"]["preflight_json"])
@@ -882,6 +883,7 @@ class TestDualColorTimingAndMultiStlWorker(unittest.TestCase):
                     sliced_3mf_path: Path | None = None,
                     sliced_filename: str | None = None,
                     preview_png: bytes | None = None,
+                    upload_digest: str = "",
                 ) -> dict[str, Any]:
                     has_cg = False
                     if sliced_3mf_path and sliced_3mf_path.is_file():
@@ -932,6 +934,8 @@ class TestDualColorTimingAndMultiStlWorker(unittest.TestCase):
             self.assertTrue(res_up["has_cg"])
             self.assertEqual(res_up["preflight"]["part_count"], 3)
             self.assertEqual(res_up["preflight"]["color_mode"], "layer_swap")
+            self.assertTrue(res_up["preflight"]["estimated"])
+            self.assertTrue(any("Bambu Studio" in w for w in res_up["preflight"]["warnings"]))
             self.assertEqual(res_up["preflight"]["est_minutes"], 54)  # 52m + 2m AMS swap
             self.assertIsNotNone(res_up["preview_png"])
             self.assertTrue(res_up["preview_png"].startswith(sw.PNG_MAGIC))
@@ -1041,6 +1045,148 @@ class TestDualColorTimingAndMultiStlWorker(unittest.TestCase):
             self.assertEqual(len(uploaded_res), 1)
             self.assertEqual(uploaded_res[0]["total_copies"], 5)
             self.assertEqual(uploaded_res[0]["part_count"], 5)
+
+    def test_multi_plate_aggregation_clamped_swap_z_oversized_3mf_and_value_error(self) -> None:
+        # 1. Multi-plate slice_info.config sums weights even when plate 2 lacks plate-level weight
+        multi_xml = (
+            b"<config>"
+            b"<plate><metadata key='prediction' value='1200'/><metadata key='weight' value='15.0'/>"
+            b"<filament id='1' type='PLA' used_g='15.0'/></plate>"
+            b"<plate><metadata key='prediction' value='1800'/>"
+            b"<filament id='1' type='PLA' used_g='10.5'/></plate>"
+            b"</config>"
+        )
+        si = sw.parse_slice_info_xml(multi_xml)
+        self.assertEqual(si["est_seconds"], 3000)
+        self.assertEqual(si["weight_g"], 25.5)
+        self.assertEqual(si["filament_count"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 2. Multi-plate result.json + clamped swap_z_mm propagation
+            box_stl = root / "short_box.stl"
+            _make_binary_stl_box(box_stl, 20.0, 20.0, 10.0)
+            p_json = root / "p.json"
+            p_json.write_text('{"filament_id": "GFA00"}', encoding="utf-8")
+
+            fake_slicer = root / "fake_multiplate.py"
+            fake_slicer.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys, zipfile\n"
+                "args = sys.argv[1:]\n"
+                "out_dir = pathlib.Path(args[args.index('--outputdir') + 1])\n"
+                "out_3mf = out_dir / args[args.index('--export-3mf') + 1]\n"
+                "(out_dir / 'result.json').write_text(json.dumps({\n"
+                "  'return_code': 0,\n"
+                "  'sliced_plates': [\n"
+                "    {'total_predication': 600, 'filaments': [{'id': 1, 'total_used_g': 8.0}]},\n"
+                "    {'total_predication': 900, 'filaments': [{'id': 1, 'total_used_g': 12.0}]}\n"
+                "  ]\n"
+                "}))\n"
+                "with zipfile.ZipFile(out_3mf, 'w') as z:\n"
+                "  z.writestr('Metadata/slice_info.config', '<config><plate><metadata key=\"prediction\" value=\"600\"/><filament id=\"1\" type=\"PLA\" used_g=\"8.0\"/></plate></config>')\n",
+                encoding="utf-8",
+            )
+            fake_slicer.chmod(stat.S_IRWXU)
+
+            res = sw.slice_job_file(
+                box_stl,
+                root / "work",
+                material="Black + White",
+                slicer_bin=fake_slicer,
+                profile_paths={"machine": p_json, "process": p_json, "Bambu PLA Basic @BBL X2D 0.4 nozzle": p_json},
+                slicer_name="BambuStudio 02.09.02.62",
+                color_mode="layer_swap",
+                secondary_material="White",
+                color_swap_z_mm=99.0,  # far above 10mm box -> must clamp
+            )
+            self.assertTrue(res["ok"])
+            # Summed 600 + 900 + 120s fallback = 1620s -> 27 min; 8 + 12 + 2.5g = 22.5g
+            self.assertEqual(res["preflight"]["est_minutes"], 27)
+            self.assertEqual(res["preflight"]["weight_g"], 22.5)
+            self.assertTrue(res["preflight"]["estimated"])
+            self.assertLess(res["preflight"]["color_swap_z_mm"], 10.0)
+            self.assertEqual(
+                res["preflight"]["swap_layer"],
+                max(2, int(round(res["preflight"]["color_swap_z_mm"] / 0.2))),
+            )
+
+            # 3. Oversized .3mf upload sets slice_terminal + sliced=False instead of fake success
+            oversized = root / "huge.3mf"
+            oversized.write_bytes(b"PK\x03\x04" + b"x" * 2048)
+            captured_payload: dict[str, Any] = {}
+
+            class _FakeResp:
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *a: Any) -> None:
+                    pass
+
+                def read(self) -> bytes:
+                    return b'{"ok": true}'
+
+            def _fake_urlopen(req: Any, timeout: int = 30) -> _FakeResp:
+                fields, files = station_server.parse_multipart_form_data(
+                    req.get_header("Content-type"), req.data
+                )
+                captured_payload["fields"] = fields
+                captured_payload["files"] = files
+                return _FakeResp()
+
+            client = sw.StationClient("http://127.0.0.1:9", "pk", slicer_token="st")
+            with mock.patch.object(sw, "MAX_MULTIPART_BYTES", 1024), \
+                 mock.patch.object(sw.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                client.upload_result(
+                    11,
+                    {"ok": True, "sliced": True, "warnings": []},
+                    sliced_3mf_path=oversized,
+                    sliced_filename="huge.3mf",
+                    upload_digest="dig123",
+                )
+            pf_sent = json.loads(captured_payload["fields"]["preflight_json"])
+            self.assertFalse(pf_sent["sliced"])
+            self.assertTrue(pf_sent["slice_failed"])
+            self.assertTrue(pf_sent["slice_terminal"])
+            self.assertEqual(pf_sent["slice_terminal_digest"], "dig123")
+            self.assertNotIn("sliced_file", captured_payload["files"])
+
+            # 4. SliceWorker catches ValueError from slice_job_file and marks job permanently failed
+            reported: list[dict[str, Any]] = []
+
+            class _BadMeshClient:
+                def fetch_pending(self) -> list[dict[str, Any]]:
+                    return [{
+                        "id": 77,
+                        "code": "SZ-077",
+                        "track": "fdm",
+                        "material": "PLA",
+                        "part_name": "Broken",
+                        "file_name": "broken.stl",
+                        "color_mode": "single",
+                        "upload_digest": "bad-dig",
+                    }]
+
+                def download_job_file(self, job_id: int, dest: Path, max_bytes: int = sw.MAX_FILE_BYTES) -> int:
+                    dest.write_bytes(b"corrupt")
+                    return 7
+
+                def upload_result(self, job_id: int, preflight: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                    reported.append(preflight)
+                    return {"ok": True}
+
+            worker = sw.SliceWorker(
+                _BadMeshClient(),  # type: ignore[arg-type]
+                slicer_bin=fake_slicer,
+                profile_paths={"machine": p_json, "process": p_json},
+                slicer_name="BambuStudio",
+            )
+            with mock.patch.object(sw, "slice_job_file", side_effect=ValueError("Empty STL triangle soup")):
+                ok_n, other_n = worker.poll_once()
+            self.assertEqual((ok_n, other_n), (0, 1))
+            self.assertEqual(len(reported), 1)
+            self.assertTrue(reported[0]["slice_terminal"])
+            self.assertEqual(reported[0]["slice_terminal_digest"], "bad-dig")
 
 
 if __name__ == "__main__":

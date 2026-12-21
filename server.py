@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from db import DBError, PrintStationDB, utc_now_iso
+from db import DBError, PrintStationDB, bucket_for_minutes, utc_now_iso
 from preflight import MAX_PREVIEW_BYTES, inspect_3mf, inspect_dual_stl, inspect_multi_stl, inspect_stl
 
 PREFIX = os.environ.get("MUSZ_PREFIX", "/musz-print").rstrip("/") or "/musz-print"
@@ -58,6 +58,8 @@ UPLOAD_PART_MAX_AGE = 2 * 3600
 UPLOAD_HEADER = struct.Struct("!I")
 MAX_JSON_BODY_BYTES = 256 * 1024          # 256 KiB
 MAX_SNAPSHOT_BODY_BYTES = 1 * 1024 * 1024 # 1 MiB
+MAX_BATCH_ZIP_BYTES = 120 * 1024 * 1024   # 120 MiB aggregate uncompressed zip input cap
+PREVIEW_TRIS_TIERS = (4000, 8000, 12000, 16000, 22000)
 JPEG_MAGIC = b"\xff\xd8\xff"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -146,6 +148,7 @@ def build_config_dict(pin: str, secure_cookies: bool = False) -> dict[str, Any]:
         "pin_iterations": PBKDF2_ITERATIONS,
         "cookie_secret": secrets.token_hex(32),
         "snapshot_token": secrets.token_hex(24),
+        "slicer_token": secrets.token_hex(24),
         "secure_cookies": bool(secure_cookies),
     }
 
@@ -190,9 +193,10 @@ def _validate_loaded_config(cfg: dict[str, Any]) -> None:
         raise ValueError("Config 'pin_salt' or 'pin_hash' is too short.")
     if len(cfg["cookie_secret"].strip()) < 16:
         raise ValueError("Config 'cookie_secret' must be at least 16 characters.")
-    snap = cfg.get("snapshot_token")
-    if isinstance(snap, str) and snap.strip() and (_is_placeholder_secret(snap) or len(snap.strip()) < 16):
-        raise ValueError("Config 'snapshot_token' must be a valid non-placeholder token (>= 16 chars).")
+    for tok_key in ("snapshot_token", "slicer_token"):
+        tok_val = cfg.get(tok_key)
+        if isinstance(tok_val, str) and tok_val.strip() and (_is_placeholder_secret(tok_val) or len(tok_val.strip()) < 16):
+            raise ValueError(f"Config '{tok_key}' must be a valid non-placeholder token (>= 16 chars).")
 
 
 def load_or_create_config(config_path: Path) -> tuple[dict[str, Any], str | None]:
@@ -203,9 +207,18 @@ def load_or_create_config(config_path: Path) -> tuple[dict[str, Any], str | None
         _validate_loaded_config(cfg)
         cfg.setdefault("pin_iterations", PBKDF2_ITERATIONS)
         cfg.setdefault("secure_cookies", False)
+        dirty = False
         if not isinstance(cfg.get("snapshot_token"), str) or not cfg["snapshot_token"].strip():
             cfg["snapshot_token"] = secrets.token_hex(24)
-            write_secure_json(config_path, cfg)
+            dirty = True
+        if not isinstance(cfg.get("slicer_token"), str) or not cfg["slicer_token"].strip():
+            cfg["slicer_token"] = secrets.token_hex(24)
+            dirty = True
+        if dirty:
+            try:
+                write_secure_json(config_path, cfg)
+            except OSError as exc:
+                LOG.warning("Could not persist generated tokens to %s: %s", config_path, exc)
         return cfg, None
 
     generated_pin = f"{secrets.randbelow(900000) + 100000:06d}"
@@ -706,9 +719,10 @@ class PrintStationHandler(BaseHTTPRequestHandler):
     def _client_ip(self) -> str:
         peer = self.client_address[0] if self.client_address else "0.0.0.0"
         if peer in ("127.0.0.1", "::1"):
-            cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
-            if cf_ip:
-                return cf_ip[:64]
+            if os.environ.get("MUSZ_TRUST_CF_CONNECTING_IP") == "1":
+                cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
+                if cf_ip:
+                    return cf_ip[:64]
             xff = self.headers.get("X-Forwarded-For", "").strip()
             if xff:
                 # Use trailing entry appended by our trusted local proxy.
@@ -742,6 +756,18 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         if not isinstance(expected, str) or not expected:
             return False
         provided = (self.headers.get("X-Snapshot-Token") or "").strip()
+        if not provided:
+            return False
+        return hmac.compare_digest(provided, expected)
+
+    def _is_slicer_token_valid(self) -> bool:
+        expected = self.server.config.get("slicer_token")
+        if not isinstance(expected, str) or not expected:
+            return False
+        provided = (
+            (self.headers.get("X-Slicer-Token") or "").strip()
+            or (self.headers.get("X-Snapshot-Token") or "").strip()
+        )
         if not provided:
             return False
         return hmac.compare_digest(provided, expected)
@@ -898,6 +924,18 @@ class PrintStationHandler(BaseHTTPRequestHandler):
             return True
         self._send_error_json(401, "Admin cookie or valid X-Snapshot-Token required.")
         return False
+
+    def _require_admin_or_slicer_token(self) -> bool:
+        if self._is_admin() or self._is_slicer_token_valid():
+            return True
+        self._send_error_json(401, "Admin cookie or valid X-Slicer-Token required.")
+        return False
+
+    def _ensure_slicer_job_access(self, job_id: int) -> None:
+        if self._is_admin():
+            return
+        if not self.server.db.is_job_slicer_eligible(job_id):
+            raise DBError("Job is not an eligible queued FDM print for slicing.", 409)
 
     # ------------------------------------------------------------------
     # Static & HTML serving
@@ -1206,7 +1244,7 @@ class PrintStationHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/admin/slicer/pending":
-                if not self._require_admin_or_snapshot_token():
+                if not self._require_admin_or_slicer_token():
                     return
                 self._send_json(
                     200,
@@ -1217,24 +1255,30 @@ class PrintStationHandler(BaseHTTPRequestHandler):
 
             m_slicer_file = re.fullmatch(r"/api/admin/slicer/jobs/(\d+)/file", route)
             if m_slicer_file:
-                if not self._require_admin_or_snapshot_token():
+                if not self._require_admin_or_slicer_token():
                     return
-                self._handle_download_job_file(int(m_slicer_file.group(1)), head_only=head_only)
+                jid = int(m_slicer_file.group(1))
+                self._ensure_slicer_job_access(jid)
+                self._handle_download_job_file(jid, head_only=head_only)
                 return
 
             m_slicer_file2 = re.fullmatch(r"/api/admin/slicer/jobs/(\d+)/file2", route)
             if m_slicer_file2:
-                if not self._require_admin_or_snapshot_token():
+                if not self._require_admin_or_slicer_token():
                     return
-                self._handle_download_job_secondary_file(int(m_slicer_file2.group(1)), head_only=head_only)
+                jid = int(m_slicer_file2.group(1))
+                self._ensure_slicer_job_access(jid)
+                self._handle_download_job_secondary_file(jid, head_only=head_only)
                 return
 
             m_slicer_file_idx = re.fullmatch(r"/api/admin/slicer/jobs/(\d+)/files/(\d+)", route)
             if m_slicer_file_idx:
-                if not self._require_admin_or_snapshot_token():
+                if not self._require_admin_or_slicer_token():
                     return
+                jid = int(m_slicer_file_idx.group(1))
+                self._ensure_slicer_job_access(jid)
                 self._handle_download_job_file_by_index(
-                    int(m_slicer_file_idx.group(1)), int(m_slicer_file_idx.group(2)), head_only=head_only
+                    jid, int(m_slicer_file_idx.group(2)), head_only=head_only
                 )
                 return
 
@@ -1326,6 +1370,8 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         if any(v.strip().lower() in ("1", "true", "yes") for v in q.get("raw", [])):
             return False
         token = sign_direct_download_token(payload, str(self.server.config["cookie_secret"]))
+        if len(token) > 1024:
+            return False
         safe_url_name = urllib.parse.quote(sanitize_header_filename(filename), safe=".-_")
         location = f"{base}/dl/{token}/{safe_url_name}"
         self.send_response(302)
@@ -1532,50 +1578,79 @@ class PrintStationHandler(BaseHTTPRequestHandler):
             {"k": "zip", "j": job_id}, zip_filename, query=query, head_only=head_only
         ):
             return
-        buf = io.BytesIO()
         used_names: set[str] = set()
         added = 0
+        total_raw_bytes = 0
 
-        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in all_files:
-                real_path = self._safe_upload_path(item.get("file_path"))
-                if real_path is None:
-                    continue
-                orig_name = item.get("file_name") or os.path.basename(real_path)
-                try:
-                    safe_orig, _ = sanitize_filename(orig_name)
-                except ValueError:
-                    safe_orig = sanitize_zip_segment(orig_name, "model.stl")
+        with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spool:
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in all_files:
+                    real_path = self._safe_upload_path(item.get("file_path"))
+                    if real_path is None:
+                        continue
+                    try:
+                        fsize = os.path.getsize(real_path)
+                    except OSError:
+                        continue
+                    if total_raw_bytes + fsize > MAX_BATCH_ZIP_BYTES:
+                        raise DBError("Selected files exceed the 120 MB batch ZIP limit.", 413)
+                    total_raw_bytes += fsize
+                    orig_name = item.get("file_name") or os.path.basename(real_path)
+                    try:
+                        safe_orig, _ = sanitize_filename(orig_name)
+                    except ValueError:
+                        safe_orig = sanitize_zip_segment(orig_name, "model.stl")
 
-                item_copies = int(item.get("copies") or 1)
-                if item_copies > 1:
-                    s_stem, s_ext = os.path.splitext(safe_orig)
-                    safe_orig = f"{s_stem}_x{item_copies}{s_ext}"
-                arc_name = f"{code_seg}_{safe_orig}"
-                if arc_name in used_names:
-                    stem, ext = os.path.splitext(arc_name)
-                    dup_idx = 2
-                    while f"{stem}_{dup_idx}{ext}" in used_names:
-                        dup_idx += 1
-                    arc_name = f"{stem}_{dup_idx}{ext}"
-                used_names.add(arc_name)
-                zf.write(real_path, arcname=arc_name)
-                added += 1
+                    item_copies = int(item.get("copies") or 1)
+                    if item_copies > 1:
+                        s_stem, s_ext = os.path.splitext(safe_orig)
+                        safe_orig = f"{s_stem}_x{item_copies}{s_ext}"
+                    arc_name = f"{code_seg}_{safe_orig}"
+                    if arc_name in used_names:
+                        stem, ext = os.path.splitext(arc_name)
+                        dup_idx = 2
+                        while f"{stem}_{dup_idx}{ext}" in used_names:
+                            dup_idx += 1
+                        arc_name = f"{stem}_{dup_idx}{ext}"
+                    used_names.add(arc_name)
+                    zf.write(real_path, arcname=arc_name)
+                    added += 1
 
-        if added == 0:
-            raise DBError("No uploaded files available for this job.", 404)
+            if added == 0:
+                raise DBError("No uploaded files available for this job.", 404)
 
-        zip_bytes = buf.getvalue()
-        self._send_bytes(
-            200,
-            zip_bytes,
-            "application/zip",
-            extra_headers=[
-                ("Content-Disposition", f'attachment; filename="{zip_filename}"'),
-                ("Cache-Control", "no-store"),
-            ],
-            head_only=head_only,
-        )
+            spool.seek(0, io.SEEK_END)
+            zip_len = spool.tell()
+            spool.seek(0)
+            self._send_spooled_zip(spool, zip_len, zip_filename, head_only=head_only)
+
+    def _send_spooled_zip(
+        self,
+        spool: Any,
+        zip_len: int,
+        zip_filename: str,
+        *,
+        head_only: bool = False,
+    ) -> None:
+        self.send_response(200)
+        self._send_security_headers()
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(zip_len))
+        self.send_header("Content-Disposition", f'attachment; filename="{zip_filename}"')
+        self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+            if not head_only:
+                while True:
+                    chunk = spool.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            LOG.info("Connection closed during ZIP stream.")
 
     def _handle_download_job_sliced_file(
         self,
@@ -1622,75 +1697,75 @@ class PrintStationHandler(BaseHTTPRequestHandler):
             head_only=head_only,
         ):
             return
-        buf = io.BytesIO()
         used_names: set[str] = set()
         added_files = 0
+        total_raw_bytes = 0
         missing_notes: list[str] = []
 
-        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in jobs:
-                code_seg = sanitize_zip_segment(str(item["code"]), "JOB")
-                maker_seg = sanitize_zip_segment(str(item["maker_name"]), "maker")
-                primary_cp = int(item.get("copies") or 1)
-                item_entries: list[tuple[str | None, str | None, int]] = [
-                    (item.get("file_path"), item.get("file_name"), primary_cp),
-                ]
-                for extra in self.server.db._parse_extra_files(item.get("extra_files_json")):
-                    item_entries.append((extra.get("file_path"), extra.get("file_name"), int(extra.get("copies") or 1)))
-                if item.get("secondary_file_path"):
-                    item_entries.append((item.get("secondary_file_path"), item.get("secondary_file_name"), primary_cp))
+        with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spool:
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in jobs:
+                    code_seg = sanitize_zip_segment(str(item["code"]), "JOB")
+                    maker_seg = sanitize_zip_segment(str(item["maker_name"]), "maker")
+                    primary_cp = int(item.get("copies") or 1)
+                    item_entries: list[tuple[str | None, str | None, int]] = [
+                        (item.get("file_path"), item.get("file_name"), primary_cp),
+                    ]
+                    for extra in self.server.db._parse_extra_files(item.get("extra_files_json")):
+                        item_entries.append((extra.get("file_path"), extra.get("file_name"), int(extra.get("copies") or 1)))
+                    if item.get("secondary_file_path"):
+                        item_entries.append((item.get("secondary_file_path"), item.get("secondary_file_name"), primary_cp))
 
-                job_added = 0
-                for raw_p, raw_n, entry_cp in item_entries:
-                    real_path = self._safe_upload_path(raw_p)
-                    if real_path is None:
-                        continue
-                    orig_name = raw_n or os.path.basename(real_path)
-                    try:
-                        safe_orig, _ = sanitize_filename(orig_name)
-                    except ValueError:
-                        safe_orig = sanitize_zip_segment(orig_name, "model.bin")
+                    job_added = 0
+                    for raw_p, raw_n, entry_cp in item_entries:
+                        real_path = self._safe_upload_path(raw_p)
+                        if real_path is None:
+                            continue
+                        try:
+                            fsize = os.path.getsize(real_path)
+                        except OSError:
+                            continue
+                        if total_raw_bytes + fsize > MAX_BATCH_ZIP_BYTES:
+                            raise DBError("Selected batch files exceed the 120 MB ZIP limit.", 413)
+                        total_raw_bytes += fsize
+                        orig_name = raw_n or os.path.basename(real_path)
+                        try:
+                            safe_orig, _ = sanitize_filename(orig_name)
+                        except ValueError:
+                            safe_orig = sanitize_zip_segment(orig_name, "model.bin")
 
-                    if entry_cp > 1:
-                        s_stem, s_ext = os.path.splitext(safe_orig)
-                        safe_orig = f"{s_stem}_x{entry_cp}{s_ext}"
-                    arc_name = f"{code_seg}_{maker_seg}_{safe_orig}"
-                    if arc_name in used_names:
-                        stem, ext = os.path.splitext(arc_name)
-                        idx = 2
-                        while f"{stem}_{idx}{ext}" in used_names:
-                            idx += 1
-                        arc_name = f"{stem}_{idx}{ext}"
-                    used_names.add(arc_name)
+                        if entry_cp > 1:
+                            s_stem, s_ext = os.path.splitext(safe_orig)
+                            safe_orig = f"{s_stem}_x{entry_cp}{s_ext}"
+                        arc_name = f"{code_seg}_{maker_seg}_{safe_orig}"
+                        if arc_name in used_names:
+                            stem, ext = os.path.splitext(arc_name)
+                            idx = 2
+                            while f"{stem}_{idx}{ext}" in used_names:
+                                idx += 1
+                            arc_name = f"{stem}_{idx}{ext}"
+                        used_names.add(arc_name)
 
-                    zf.write(real_path, arcname=arc_name)
-                    added_files += 1
-                    job_added += 1
+                        zf.write(real_path, arcname=arc_name)
+                        added_files += 1
+                        job_added += 1
 
-                if job_added == 0:
-                    missing_notes.append(f"{item['code']} ({item['maker_name']}): no uploaded file (USB or purged)")
+                    if job_added == 0:
+                        missing_notes.append(f"{item['code']} ({item['maker_name']}): no uploaded file (USB or purged)")
 
-            if added_files == 0:
-                raise DBError("No uploaded files found for the selected jobs.", 404)
+                if added_files == 0:
+                    raise DBError("No uploaded files found for the selected jobs.", 404)
 
-            if missing_notes:
-                zf.writestr(
-                    "MISSING_OR_USB_JOBS.txt",
-                    ("\n".join(missing_notes) + "\n").encode("utf-8"),
-                )
+                if missing_notes:
+                    zf.writestr(
+                        "MISSING_OR_USB_JOBS.txt",
+                        ("\n".join(missing_notes) + "\n").encode("utf-8"),
+                    )
 
-        zip_bytes = buf.getvalue()
-        zip_filename = sanitize_header_filename(f"musz_{label}.zip")
-        self._send_bytes(
-            200,
-            zip_bytes,
-            "application/zip",
-            extra_headers=[
-                ("Content-Disposition", f'attachment; filename="{zip_filename}"'),
-                ("Cache-Control", "no-store"),
-            ],
-            head_only=head_only,
-        )
+            spool.seek(0, io.SEEK_END)
+            zip_len = spool.tell()
+            spool.seek(0)
+            self._send_spooled_zip(spool, zip_len, zip_filename, head_only=head_only)
 
     # ------------------------------------------------------------------
     # POST endpoints
@@ -1727,6 +1802,7 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         """Build and disk-cache a compact, connected gzipped binary STL for interactive 3D previews."""
         from tools.slice_worker import decimate_stl_bytes_to_binary
 
+        snapped_tris = min(PREVIEW_TRIS_TIERS, key=lambda tier: abs(tier - max_tris))
         st = os.stat(real_path)
         cache_dir = self.server.db.data_dir / "preview_meshes"
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1734,8 +1810,9 @@ class PrintStationHandler(BaseHTTPRequestHandler):
             os.chmod(cache_dir, 0o700)
         except OSError:
             pass
-        key_raw = f"{real_path}:{st.st_mtime_ns}:{st.st_size}:{max_tris}:v2".encode("utf-8")
-        cache_file = cache_dir / f"{hashlib.sha256(key_raw).hexdigest()[:24]}.stl.gz"
+        path_prefix = hashlib.sha256(real_path.encode("utf-8")).hexdigest()[:12]
+        key_raw = f"{real_path}:{st.st_mtime_ns}:{st.st_size}:{snapped_tris}:v3".encode("utf-8")
+        cache_file = cache_dir / f"{path_prefix}_{hashlib.sha256(key_raw).hexdigest()[:16]}.stl.gz"
         if cache_file.is_file():
             try:
                 return cache_file.read_bytes()
@@ -1744,9 +1821,11 @@ class PrintStationHandler(BaseHTTPRequestHandler):
 
         data = Path(real_path).read_bytes()
         try:
-            payload = decimate_stl_bytes_to_binary(data, max_tris)
+            payload = decimate_stl_bytes_to_binary(data, snapped_tris)
         except (ValueError, OverflowError, struct.error):
-            payload = data
+            raise DBError("3D preview mesh could not be generated from this file.", 422)
+        if not payload or len(payload) <= 84:
+            raise DBError("3D preview mesh could not be generated from this file.", 422)
 
         gz_bytes = gzip.compress(payload, compresslevel=6)
         tmp = cache_dir / f".{cache_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
@@ -1901,10 +1980,11 @@ class PrintStationHandler(BaseHTTPRequestHandler):
         return f"{clean_stem}{ext}"
 
     def _handle_slicer_job_result(self, job_id: int) -> None:
-        if not self._require_admin_or_snapshot_token():
+        if not self._require_admin_or_slicer_token():
             return
         if self.server.db.get_job_file_info(job_id) is None:
             raise DBError("Job not found.", 404)
+        self._ensure_slicer_job_access(job_id)
 
         content_type = self.headers.get("Content-Type", "")
         is_multipart = content_type.lower().startswith("multipart/form-data")
@@ -2396,11 +2476,7 @@ class PrintStationHandler(BaseHTTPRequestHandler):
                         pass
 
         def _bucket_for_minutes(mins: int, cap_m: int) -> str:
-            if mins > cap_m:
-                return "overnight"
-            if mins <= 60:
-                return "<1h"
-            return "1-3h"
+            return bucket_for_minutes(mins, cap_m)
 
         try:
             if uploaded_extra_files:

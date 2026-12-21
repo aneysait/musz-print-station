@@ -97,8 +97,14 @@ def _init_test_db(db_path: Path) -> None:
 class _FakeTLSSocket:
     """In-memory bidirectional socket pair wrapper simulating TLS over socketpair."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, *, peer_cert_der: bytes = b"CN=SN_LAN_01") -> None:
         self._sock = sock
+        self._peer_cert_der = peer_cert_der
+
+    def getpeercert(self, binary_form: bool = False) -> bytes | dict:
+        if binary_form:
+            return self._peer_cert_der
+        return {}
 
     def settimeout(self, timeout: float | None) -> None:
         self._sock.settimeout(timeout)
@@ -704,6 +710,114 @@ class TestReadOnlyMQTTAndLANReports(unittest.TestCase):
                 )
             finally:
                 con.close()
+
+    def test_lan_cert_mismatch_empty_ams_split_packet_eta_sync_and_custom_relay_ids(self) -> None:
+        # 1. LAN MQTT rejects mismatched peer TLS cert BEFORE sending CONNECT (#14)
+        client_sock, broker_sock = socket.socketpair()
+        try:
+            class _WrongCertContext:
+                check_hostname = False
+                verify_mode = ssl.CERT_NONE
+
+                def wrap_socket(self, sock, server_hostname=None):
+                    return _FakeTLSSocket(sock, peer_cert_der=b"CN=OTHER_PRINTER_99")
+
+            with mock.patch("bambu_cloud.socket.create_connection", return_value=client_sock):
+                with self.assertRaises(ConnectionError):
+                    bambu_cloud._run_mqtt_report_session(
+                        host="192.168.50.11",
+                        port=8883,
+                        username="bblp",
+                        password="SECRET_ACCESS_CODE",
+                        serial_map={"SN_LAN_01": "01-amber"},
+                        handle_report=lambda _p, _r: None,
+                        tls_context=_WrongCertContext(),
+                        client_prefix="test",
+                        label="test-lan",
+                        expected_cert_serial="SN_LAN_01",
+                    )
+            broker_sock.settimeout(0.2)
+            self.assertEqual(broker_sock.recv(1024), b"")
+        finally:
+            broker_sock.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "print_queue.sqlite3"
+            _init_test_db(db_path)
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute(
+                    """
+                    CREATE TABLE jobs (
+                        id INTEGER PRIMARY KEY,
+                        code TEXT,
+                        printer_id TEXT,
+                        status TEXT,
+                        est_minutes INTEGER,
+                        started_at TEXT,
+                        ends_at TEXT,
+                        updated_at TEXT
+                    )
+                    """
+                )
+                con.execute(
+                    "INSERT INTO jobs (id, code, printer_id, status, est_minutes) "
+                    "VALUES (1, 'SZ-104', '01-amber', 'queued', 60)"
+                )
+                con.execute("UPDATE printers SET active_job_id = 1, material = 'Green, Blue' WHERE id = '01-amber'")
+                con.execute("INSERT INTO printers (id, name, track) VALUES ('06-copper', '06 Copper', 'fdm')")
+                con.commit()
+            finally:
+                con.close()
+
+            cache: dict[str, dict] = {}
+            # 2. Split packet: packet 1 sends subtask_name, packet 2 sends RUNNING (#22)
+            bambu_cloud._apply_telemetry_to_db(
+                db_path, "01-amber", {"subtask_name": "SZ-104_bracket.3mf"}, cache
+            )
+            bambu_cloud._apply_telemetry_to_db(
+                db_path, "01-amber", {"gcode_state": "RUNNING", "mc_remaining_time": 42}, cache
+            )
+            con = sqlite3.connect(str(db_path))
+            try:
+                j_status, j_end1 = con.execute("SELECT status, ends_at FROM jobs WHERE id = 1").fetchone()
+                self.assertEqual(j_status, "printing")
+                self.assertIsNotNone(j_end1)
+            finally:
+                con.close()
+
+            # 3. Live remaining_time updates already-printing job's ends_at (#38)
+            bambu_cloud._apply_telemetry_to_db(
+                db_path, "01-amber", {"gcode_state": "RUNNING", "mc_remaining_time": 12}, cache
+            )
+            con = sqlite3.connect(str(db_path))
+            try:
+                p_end, = con.execute("SELECT ends_at FROM printers WHERE id = '01-amber'").fetchone()
+                j_end2, = con.execute("SELECT ends_at FROM jobs WHERE id = 1").fetchone()
+                self.assertEqual(j_end2, p_end)
+                self.assertNotEqual(j_end2, j_end1)
+            finally:
+                con.close()
+
+            # 4. Explicit empty AMS report clears stale printers.material (#20)
+            bambu_cloud._apply_telemetry_to_db(
+                db_path, "01-amber", {"ams": {"ams": [{"id": "0", "tray": []}]}}, cache
+            )
+            con = sqlite3.connect(str(db_path))
+            try:
+                mat_after, = con.execute("SELECT material FROM printers WHERE id = '01-amber'").fetchone()
+                self.assertEqual(mat_after, "")
+            finally:
+                con.close()
+
+            # 5. bambu_relay receive accepts custom FDM printer ID present in SQLite (#43)
+            packet = json.dumps(["06-copper", {"gcode_state": "IDLE"}]).encode("utf-8") + b"\n"
+            out_buf = io.StringIO()
+            fake_stdin = mock.MagicMock()
+            fake_stdin.buffer = io.BytesIO(packet)
+            with mock.patch.object(sys, "stdin", fake_stdin), contextlib.redirect_stdout(out_buf):
+                bambu_relay.receive(db_path)
+            self.assertEqual(out_buf.getvalue().splitlines(), ["READY", "OK"])
 
 
 if __name__ == "__main__":

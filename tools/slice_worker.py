@@ -875,20 +875,22 @@ def decimate_stl_bytes_to_binary(raw: bytes, max_tris: int) -> bytes:
                 off += 50
                 kept += 1
             if kept == 0:
-                return raw
+                raise ValueError("No valid triangles found in binary STL.")
             struct.pack_into("<I", out, 80, kept)
             return bytes(out[:off])
 
         vx, vy, vz, faces = _cluster_binary_stl_mesh(raw, bin_count, target)
         if not faces:
-            return raw
+            raise ValueError("Binary STL decimation produced no faces.")
         packed = _pack_indexed_to_binary_stl(vx, vy, vz, faces)
-        return packed if len(packed) > 84 else raw
+        if len(packed) <= 84:
+            raise ValueError("Binary STL decimation produced empty output.")
+        return packed
 
     # ASCII STL fallback -> always emit compact binary STL
     tris = _parse_ascii_stl_triangles(raw)
     if not tris:
-        return raw
+        raise ValueError("Input is neither a valid binary nor ASCII STL.")
     if len(tris) <= target:
         out = bytearray(84 + len(tris) * 50)
         out[:16] = b"musz-preview-stl"
@@ -916,15 +918,17 @@ def decimate_stl_bytes_to_binary(raw: bytes, max_tris: int) -> bytes:
             off += 50
             kept += 1
         if kept == 0:
-            return raw
+            raise ValueError("No valid triangles found in ASCII STL.")
         struct.pack_into("<I", out, 80, kept)
         return bytes(out[:off])
 
     vx, vy, vz, faces = _cluster_triangle_list(tris, target)
     if not faces:
-        return raw
+        raise ValueError("ASCII STL decimation produced no faces.")
     packed = _pack_indexed_to_binary_stl(vx, vy, vz, faces)
-    return packed if len(packed) > 84 else raw
+    if len(packed) <= 84:
+        raise ValueError("ASCII STL decimation produced empty output.")
+    return packed
 
 
 def load_stl_triangles(stl_path: Path, max_triangles: int = 24000) -> list[Triangle]:
@@ -2153,6 +2157,8 @@ def parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
     est_seconds = 0
     weight_g = 0.0
     filament_types: list[str] = []
+    filament_ids: set[str] = set()
+    max_plate_filaments = 0
     max_layer = 0
     support_used = False
     slicer_ver = ""
@@ -2162,6 +2168,7 @@ def parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
             slicer_ver = (hi.attrib.get("value") or "").strip()
 
     for plate in root.findall(".//plate"):
+        plate_weight_g = 0.0
         for meta in plate.findall("metadata"):
             key = (meta.attrib.get("key") or "").strip()
             val = (meta.attrib.get("value") or "").strip()
@@ -2172,23 +2179,30 @@ def parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
                     pass
             elif key == "weight" and val:
                 try:
-                    weight_g += max(0.0, float(val))
+                    plate_weight_g += max(0.0, float(val))
                 except ValueError:
                     pass
             elif key == "support_used" and val.lower() == "true":
                 support_used = True
 
-        for fil in plate.findall("filament"):
+        plate_fils = plate.findall("filament")
+        max_plate_filaments = max(max_plate_filaments, len(plate_fils))
+        plate_fil_weight_g = 0.0
+        for fil in plate_fils:
+            fid = (fil.attrib.get("id") or "").strip()
+            if fid:
+                filament_ids.add(fid)
             ftype = (fil.attrib.get("type") or "").strip()
             if ftype and ftype not in filament_types:
                 filament_types.append(ftype)
-            if weight_g <= 0.0:
-                used_g = (fil.attrib.get("used_g") or "").strip()
-                if used_g:
-                    try:
-                        weight_g += max(0.0, float(used_g))
-                    except ValueError:
-                        pass
+            used_g = (fil.attrib.get("used_g") or "").strip()
+            if used_g:
+                try:
+                    plate_fil_weight_g += max(0.0, float(used_g))
+                except ValueError:
+                    pass
+
+        weight_g += plate_weight_g if plate_weight_g > 0.0 else plate_fil_weight_g
 
         for lfl in plate.findall(".//layer_filament_list"):
             ranges = (lfl.attrib.get("layer_ranges") or "").strip().split()
@@ -2196,11 +2210,12 @@ def parse_slice_info_xml(raw_xml: bytes) -> dict[str, Any]:
                 if tok.isdigit():
                     max_layer = max(max_layer, int(tok) + 1)
 
+    filament_count = len(filament_ids) if filament_ids else max_plate_filaments
     return {
         "est_seconds": est_seconds or None,
         "weight_g": round(weight_g, 2) if weight_g > 0 else None,
         "filament_type": ", ".join(filament_types),
-        "filament_count": len(root.findall(".//plate/filament")),
+        "filament_count": filament_count,
         "layer_count": max_layer or None,
         "support_used": support_used,
         "slicer_version": slicer_ver,
@@ -2930,6 +2945,13 @@ def slice_job_file(
             if all_stl_inputs:
                 swap_3mf = work_dir / "layer_swap_assembly.3mf"
                 swap_info = build_layer_swap_3mf(all_inputs, swap_z, swap_3mf)
+                clamped_swap_z = swap_info.get("swap_z_mm")
+                if isinstance(clamped_swap_z, (int, float)) and clamped_swap_z > 0:
+                    swap_z = round(float(clamped_swap_z), 2)
+                    swap_layer = max(2, int(round(swap_z / 0.2)))
+                    custom_gcode_xml = build_custom_gcode_per_layer_xml(
+                        swap_z, color_hex=hex2, extruder=2
+                    )
                 dual_proc = _write_dual_process_profile(
                     process_json,
                     work_dir / "process_layer_swap.json",
@@ -3100,24 +3122,37 @@ def slice_job_file(
     support_generated = False
 
     if isinstance(result_json, dict):
-        plates = result_json.get("sliced_plates") or []
-        if plates and isinstance(plates[0], dict):
-            p0 = plates[0]
-            pred = p0.get("total_predication") or p0.get("main_predication")
-            if isinstance(pred, (int, float)) and pred > 0:
-                est_seconds = int(round(pred))
-            fils = p0.get("filaments") or []
-            if isinstance(fils, list):
-                used_filament_count = max(used_filament_count, len(fils))
-            tot_g = sum(float(f.get("total_used_g") or 0.0) for f in fils if isinstance(f, dict))
-            if tot_g > 0:
-                weight_g = round(tot_g, 1)
-            times_info = p0.get("times") or {}
-            if isinstance(times_info, dict) and (times_info.get("support_toolpath_time") or 0) > 0:
-                support_generated = True
-            wmsg = str(p0.get("warning_message") or "").strip()
-            if wmsg:
-                warnings.append(wmsg[:220])
+        plates = [p for p in (result_json.get("sliced_plates") or []) if isinstance(p, dict)]
+        if plates:
+            plate_est_sum = 0
+            plate_weight_sum = 0.0
+            plate_fil_ids: set[str] = set()
+            max_plate_fils = 0
+            for plate_item in plates:
+                pred = plate_item.get("total_predication") or plate_item.get("main_predication")
+                if isinstance(pred, (int, float)) and pred > 0:
+                    plate_est_sum += int(round(pred))
+                fils = plate_item.get("filaments") or []
+                if isinstance(fils, list):
+                    valid_fils = [f for f in fils if isinstance(f, dict)]
+                    max_plate_fils = max(max_plate_fils, len(valid_fils))
+                    for f in valid_fils:
+                        fid = str(f.get("id") or "").strip()
+                        if fid:
+                            plate_fil_ids.add(fid)
+                        plate_weight_sum += max(0.0, float(f.get("total_used_g") or 0.0))
+                times_info = plate_item.get("times") or {}
+                if isinstance(times_info, dict) and (times_info.get("support_toolpath_time") or 0) > 0:
+                    support_generated = True
+                wmsg = str(plate_item.get("warning_message") or "").strip()[:220]
+                if wmsg and wmsg not in warnings:
+                    warnings.append(wmsg)
+            if plate_est_sum > 0:
+                est_seconds = plate_est_sum
+            if plate_weight_sum > 0:
+                weight_g = round(plate_weight_sum, 1)
+            plate_fil_count = len(plate_fil_ids) if plate_fil_ids else max_plate_fils
+            used_filament_count = max(used_filament_count, plate_fil_count)
 
     if raw_3mf.is_file():
         with zipfile.ZipFile(raw_3mf, "r") as zf:
@@ -3136,18 +3171,23 @@ def slice_job_file(
                 if si["slicer_version"] and " " not in detected_slicer:
                     detected_slicer = f"{detected_slicer} {si['slicer_version']}"
 
-            for name in zf.namelist():
+            gc_est_sum = 0
+            gc_weight_sum = 0.0
+            for name in sorted(zf.namelist()):
                 if name.endswith(".gcode"):
                     gc_metrics = parse_gcode_header_metrics(zf.read(name).decode("utf-8", errors="replace"))
-                    if est_seconds is None and gc_metrics["est_seconds"]:
-                        est_seconds = gc_metrics["est_seconds"]
-                    if weight_g is None and gc_metrics["weight_g"]:
-                        weight_g = round(gc_metrics["weight_g"], 1)
+                    if gc_metrics["est_seconds"]:
+                        gc_est_sum += int(gc_metrics["est_seconds"])
+                    if gc_metrics["weight_g"]:
+                        gc_weight_sum += float(gc_metrics["weight_g"])
                     if gc_metrics["layer_count"]:
-                        layer_count = gc_metrics["layer_count"]
+                        layer_count = max(int(layer_count or 0), int(gc_metrics["layer_count"]))
                     if gc_metrics["slicer_name"]:
                         detected_slicer = gc_metrics["slicer_name"]
-                    break
+            if est_seconds is None and gc_est_sum > 0:
+                est_seconds = gc_est_sum
+            if weight_g is None and gc_weight_sum > 0:
+                weight_g = round(gc_weight_sum, 1)
     elif gcode_path.is_file():
         gc_metrics = parse_gcode_header_metrics(gcode_path.read_text(encoding="utf-8", errors="replace"))
         est_seconds = est_seconds or gc_metrics["est_seconds"]
@@ -3193,10 +3233,15 @@ def slice_job_file(
         }
 
     # For layer_swap, add calibrated AMS swap overhead (+2 min, +2.5 g flush) if
-    # BambuStudio sliced as a single-extruder toolpath without accounting for swap.
-    if mode_norm == "layer_swap" and used_filament_count < 2:
+    # BambuStudio sliced as a single-extruder toolpath without accounting for swap,
+    # and mark the result estimated so staff verify the swap before printing.
+    layer_swap_fallback = mode_norm == "layer_swap" and used_filament_count < 2
+    if layer_swap_fallback:
         est_seconds += 120
         weight_g = round((weight_g or 0.0) + 2.5, 1)
+        warnings.append(
+            "Layer color swap fell back to single-extruder slicing; verify swap height and second filament in Bambu Studio before printing."
+        )
 
     est_minutes = min(4320, max(1, (est_seconds + 59) // 60))
     if weight_g is not None:
@@ -3246,7 +3291,7 @@ def slice_job_file(
     preflight: dict[str, Any] = {
         "ok": True,
         "sliced": True,
-        "estimated": False,
+        "estimated": bool(layer_swap_fallback),
         "slicer_name": detected_slicer,
         "est_minutes": est_minutes,
         "weight_g": weight_g,
@@ -3331,19 +3376,21 @@ class StationClient:
         self,
         base_url: str,
         proxy_key: str,
-        snapshot_token: str,
+        snapshot_token: str = "",
         *,
+        slicer_token: str = "",
         timeout: int = 30,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._proxy_key = proxy_key.strip()
-        self._snapshot_token = snapshot_token.strip()
+        self._slicer_token = (slicer_token or snapshot_token or "").strip()
+        self._snapshot_token = self._slicer_token
         self.timeout = timeout
-        self._secrets = (self._proxy_key, self._snapshot_token)
+        self._secrets = (self._proxy_key, self._slicer_token)
 
     def _auth_headers(self) -> dict[str, str]:
         headers = {
-            "X-Snapshot-Token": self._snapshot_token,
+            "X-Slicer-Token": self._slicer_token,
             "User-Agent": "musz-slice-worker/1.0",
         }
         if self._proxy_key:
@@ -3444,6 +3491,7 @@ class StationClient:
         sliced_3mf_path: Path | None = None,
         sliced_filename: str | None = None,
         preview_png: bytes | None = None,
+        upload_digest: str = "",
     ) -> dict[str, Any]:
         url = f"{self.base_url}/api/admin/slicer/jobs/{job_id}/result"
         files: list[tuple[str, str, str, bytes]] = []
@@ -3459,9 +3507,20 @@ class StationClient:
                     sf_bytes,
                 ))
             else:
+                msg = (
+                    f"Sliced .3mf ({len(sf_bytes) / (1024 * 1024):.1f} MB) exceeded "
+                    f"{MAX_MULTIPART_BYTES // (1024 * 1024)} MB upload cap; slice locally in Bambu Studio."
+                )
                 warns = list(pf_copy.get("warnings") or [])
-                warns.append("Sliced .3mf exceeded 29 MB upload cap; stats and preview uploaded.")
+                warns.append(msg)
                 pf_copy["warnings"] = warns
+                pf_copy["ok"] = False
+                pf_copy["sliced"] = False
+                pf_copy["slice_failed"] = True
+                pf_copy["slice_terminal"] = True
+                pf_copy["slice_error"] = msg
+                if upload_digest:
+                    pf_copy["slice_terminal_digest"] = upload_digest
 
         if preview_png and preview_png.startswith(PNG_MAGIC) and len(preview_png) <= MAX_PREVIEW_BYTES:
             files.append(("preview_png", "plate_1.png", "image/png", preview_png))
@@ -3725,6 +3784,19 @@ class SliceWorker:
                 )
                 self._last_job_outcome = "failed"
                 return False
+            except ValueError as exc:
+                LOG.warning("Job %s (%s) invalid mesh or geometry: %s", job_id, code, exc)
+                new_count, became_terminal = self._record_failure(job_id, permanent=True)
+                self._report_failure_warning(
+                    job_id,
+                    str(exc),
+                    material,
+                    attempts=new_count,
+                    terminal=became_terminal,
+                    upload_digest=upload_digest,
+                )
+                self._last_job_outcome = "failed"
+                return False
 
             if not res["ok"]:
                 is_perm = bool(res.get("permanent_failure"))
@@ -3762,12 +3834,17 @@ class SliceWorker:
                 return False
 
             pf = res["preflight"]
+            upload_kwargs: dict[str, Any] = {
+                "sliced_3mf_path": res["sliced_3mf_path"],
+                "sliced_filename": out_name,
+                "preview_png": res["preview_png"],
+            }
+            if upload_digest:
+                upload_kwargs["upload_digest"] = upload_digest
             self.client.upload_result(
                 job_id,
                 pf,
-                sliced_3mf_path=res["sliced_3mf_path"],
-                sliced_filename=out_name,
-                preview_png=res["preview_png"],
+                **upload_kwargs,
             )
             self._failures.pop(job_id, None)
             self._last_job_outcome = "sliced"
@@ -3908,9 +3985,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="X-Mu-Machines-Key header value (prefer MUSZ_PRINT_PROXY_KEY env var).",
     )
     p.add_argument(
+        "--slicer-token",
+        default=os.environ.get("MUSZ_SLICER_TOKEN", ""),
+        help="X-Slicer-Token header value (prefer MUSZ_SLICER_TOKEN env var).",
+    )
+    p.add_argument(
         "--snapshot-token",
         default=os.environ.get("MUSZ_SNAPSHOT_TOKEN", ""),
-        help="X-Snapshot-Token header value (prefer MUSZ_SNAPSHOT_TOKEN env var).",
+        help="Legacy fallback token option; prefer --slicer-token / MUSZ_SLICER_TOKEN.",
     )
     p.add_argument(
         "--slicer-root",
@@ -4008,9 +4090,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if res["ok"] else 1
 
     proxy_key = args.proxy_key.strip()
-    snapshot_token = args.snapshot_token.strip()
-    if not snapshot_token:
-        LOG.error("Missing MUSZ_SNAPSHOT_TOKEN (or --snapshot-token).")
+    slicer_token = args.slicer_token.strip() or args.snapshot_token.strip()
+    if not slicer_token:
+        LOG.error("Missing MUSZ_SLICER_TOKEN (or --slicer-token).")
         return 2
 
     # Allow comma-separated MUSZ_PRINT_PROXY_KEY (pick first active key)
@@ -4020,7 +4102,7 @@ def main(argv: list[str] | None = None) -> int:
     client = StationClient(
         args.url,
         proxy_key=proxy_key,
-        snapshot_token=snapshot_token,
+        slicer_token=slicer_token,
         timeout=args.http_timeout,
     )
     worker = SliceWorker(

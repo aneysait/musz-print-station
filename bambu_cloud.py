@@ -36,6 +36,8 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -305,11 +307,42 @@ def create_tls_context(*, ca_bundle: str = DEFAULT_CA_BUNDLE) -> ssl.SSLContext:
 
 
 def create_lan_tls_context() -> ssl.SSLContext:
-    """Create an unverified TLS context strictly for local Bambu LAN printer certs."""
+    """Create an unverified TLS context strictly for local Bambu LAN printer certs.
+
+    Peer identity is verified immediately after the TLS handshake by
+    _verify_lan_peer_cert() before sending any credentials.
+    """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+def _verify_lan_peer_cert(
+    sock: Any,
+    *,
+    expected_serial: str = "",
+    expected_sha256: str = "",
+) -> None:
+    """Verify the LAN printer's self-signed TLS certificate before sending access_code."""
+    serial = expected_serial.strip()
+    pinned_sha = re.sub(r"[^0-9a-fA-F]", "", expected_sha256 or "").lower()
+    if not serial and not pinned_sha:
+        return
+    getpeercert = getattr(sock, "getpeercert", None)
+    der = getpeercert(binary_form=True) if callable(getpeercert) else None
+    if not isinstance(der, (bytes, bytearray)) or not der:
+        raise ConnectionError("Bambu LAN peer did not present a TLS certificate.")
+    if pinned_sha:
+        actual_sha = hashlib.sha256(bytes(der)).hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, pinned_sha):
+            raise ConnectionError("Bambu LAN peer TLS certificate SHA-256 mismatch.")
+    if serial:
+        serial_bytes = serial.encode("ascii", errors="ignore").upper()
+        if not serial_bytes or serial_bytes not in bytes(der).upper():
+            raise ConnectionError(
+                f"Bambu LAN peer TLS certificate does not match expected serial {serial}."
+            )
 
 
 def _redact_payload(obj: Any) -> Any:
@@ -780,6 +813,15 @@ def _extract_ams_materials(print_obj: dict[str, Any]) -> tuple[str, list[dict[st
     return ", ".join(labels[:4]), trays_out
 
 
+def _has_explicit_ams_inventory(print_obj: dict[str, Any]) -> bool:
+    ams_root = print_obj.get("ams")
+    if isinstance(ams_root, dict) and isinstance(ams_root.get("ams"), list):
+        return True
+    if isinstance(print_obj.get("vt_tray"), dict):
+        return True
+    return False
+
+
 def _map_gcode_state(gcode_state: str, subtask_name: str = "") -> str | None:
     s = (gcode_state or "").upper()
     if s in ("RUNNING", "PREPARE"):
@@ -914,29 +956,44 @@ def _apply_telemetry_to_db(
                 vals.append(ends_at)
             elif mapped_status in ("free", "done_clear_bed"):
                 fields.append("ends_at = NULL")
-        code = bambu_job_code(reported_subtask)
-        if row and row[1] is not None and mapped_status == "printing" and code:
-            job = con.execute(
-                """
-                SELECT id, est_minutes FROM jobs
-                WHERE id = ? AND printer_id = ? AND code = ? AND status = 'queued'
-                """,
-                (row[1], printer_id, code),
-            ).fetchone()
-            if job:
-                job_end = ends_at or (now + timedelta(minutes=job[1] or 60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        code = bambu_job_code(cur_subtask)
+        if row and row[1] is not None and mapped_status == "printing":
+            promoted_job = False
+            if code:
+                job = con.execute(
+                    """
+                    SELECT id, est_minutes FROM jobs
+                    WHERE id = ? AND printer_id = ? AND code = ? AND status = 'queued'
+                    """,
+                    (row[1], printer_id, code),
+                ).fetchone()
+                if job:
+                    promoted_job = True
+                    job_end = ends_at or (now + timedelta(minutes=job[1] or 60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    con.execute(
+                        "UPDATE jobs SET status = 'printing', started_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
+                        (now_iso, job_end, now_iso, job[0]),
+                    )
+                    fields.append("started_at = ?")
+                    vals.append(now_iso)
+                    if not ends_at:
+                        fields.append("ends_at = ?")
+                        vals.append(job_end)
+            if not promoted_job and ends_at:
                 con.execute(
-                    "UPDATE jobs SET status = 'printing', started_at = ?, ends_at = ?, updated_at = ? WHERE id = ?",
-                    (now_iso, job_end, now_iso, job[0]),
+                    """
+                    UPDATE jobs SET ends_at = ?, updated_at = ?
+                    WHERE id = ? AND printer_id = ? AND status = 'printing'
+                      AND (? = '' OR code = ?)
+                    """,
+                    (ends_at, now_iso, row[1], printer_id, code, code),
                 )
-                fields.append("started_at = ?")
-                vals.append(now_iso)
-                if not ends_at:
-                    fields.append("ends_at = ?")
-                    vals.append(job_end)
         if mat_str:
             fields.append("material = ?")
             vals.append(mat_str)
+        elif _has_explicit_ams_inventory(print_obj):
+            fields.append("material = ?")
+            vals.append("")
         vals.append(printer_id)
         con.execute(f"UPDATE printers SET {', '.join(fields)} WHERE id = ?", vals)
         con.commit()
@@ -982,6 +1039,7 @@ def _load_lan_printers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "ip": ip,
                 "access_code": access_code,
                 "port": port,
+                "cert_sha256": str(entry.get("cert_sha256") or "").strip(),
             }
         )
     return printers
@@ -1003,6 +1061,8 @@ def _run_mqtt_report_session(
     socket_timeout: float = 30.0,
     keepalive: int = 45,
     pushall_interval: float | None = None,
+    expected_cert_serial: str = "",
+    expected_cert_sha256: str = "",
 ) -> None:
     topics = [f"device/{sn}/report" for sn in serial_map]
     sock = None
@@ -1016,6 +1076,12 @@ def _run_mqtt_report_session(
             raw_sock.close()
             raise
         sock.settimeout(socket_timeout)
+        if expected_cert_serial or expected_cert_sha256:
+            _verify_lan_peer_cert(
+                sock,
+                expected_serial=expected_cert_serial,
+                expected_sha256=expected_cert_sha256,
+            )
 
         client_id = f"{client_prefix}-{int(time.time())}"
         sock.sendall(_build_connect(client_id, username, password, keepalive=keepalive))
@@ -1144,6 +1210,7 @@ def sync_lan_reports(
         host = entry["ip"]
         port = entry["port"]
         access_code = entry["access_code"]
+        cert_sha256 = str(entry.get("cert_sha256") or "")
         serial_map = {serial: pid}
         while not stop.is_set():
             try:
@@ -1159,6 +1226,8 @@ def sync_lan_reports(
                     label=f"Bambu LAN ({pid} @ {host}:{port})",
                     stop_event=stop,
                     socket_timeout=socket_timeout,
+                    expected_cert_serial=serial,
+                    expected_cert_sha256=cert_sha256,
                 )
             except Exception as exc:
                 if stop.is_set():

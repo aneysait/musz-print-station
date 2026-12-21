@@ -107,7 +107,9 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
-        self.snapshot_token = json.loads(self.config_path.read_text(encoding="utf-8"))["snapshot_token"]
+        cfg_loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.snapshot_token = cfg_loaded["snapshot_token"]
+        self.slicer_token = cfg_loaded["slicer_token"]
 
     def tearDown(self) -> None:
         self.httpd.shutdown()
@@ -413,9 +415,13 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
         self.assertEqual(st_f2, 200)
         self.assertEqual(raw_f2, stl_part2)
 
-        # /api/admin/slicer/jobs/<id>/file2 accepts snapshot token
-        st_sf2, _, raw_sf2 = self.request(
+        # /api/admin/slicer/jobs/<id>/file2 rejects snapshot_token and accepts slicer_token
+        st_sf2_snap, _, _ = self.request(
             "GET", f"/api/admin/slicer/jobs/{job_id}/file2", headers={"X-Snapshot-Token": self.snapshot_token}
+        )
+        self.assertEqual(st_sf2_snap, 401)
+        st_sf2, _, raw_sf2 = self.request(
+            "GET", f"/api/admin/slicer/jobs/{job_id}/file2", headers={"X-Slicer-Token": self.slicer_token}
         )
         self.assertEqual(st_sf2, 200)
         self.assertEqual(raw_sf2, stl_part2)
@@ -497,9 +503,13 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
         expected_sum = sum(p["est_minutes"] for p in pf["parts"])
         self.assertEqual(pf["est_minutes"], max(8, max(p["est_minutes"] for p in pf["parts"]), expected_sum - 10))
 
-        # Pending slicer list exposes file_count and files
-        st_pend, _, raw_pend = self.request(
+        # Pending slicer list rejects camera snapshot_token and exposes file_count and files via X-Slicer-Token
+        st_pend_snap, _, _ = self.request(
             "GET", "/api/admin/slicer/pending", headers={"X-Snapshot-Token": self.snapshot_token}
+        )
+        self.assertEqual(st_pend_snap, 401)
+        st_pend, _, raw_pend = self.request(
+            "GET", "/api/admin/slicer/pending", headers={"X-Slicer-Token": self.slicer_token}
         )
         self.assertEqual(st_pend, 200)
         pending = json.loads(raw_pend)["jobs"]
@@ -507,13 +517,15 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
         self.assertEqual(pending[0]["file_count"], 3)
         self.assertEqual(len(pending[0]["files"]), 3)
 
-        # Admin-gated file downloads (/files/<idx> and /files.zip) reject snapshot token alone
+        # Admin-gated file downloads (/files/<idx> and /files.zip) reject snapshot & slicer tokens alone
         for path in (
             f"/api/admin/jobs/{job_id}/files/1",
             f"/api/admin/jobs/{job_id}/files.zip",
         ):
             st_u, _, _ = self.request("GET", path, headers={"X-Snapshot-Token": self.snapshot_token})
             self.assertEqual(st_u, 401, path)
+            st_u2, _, _ = self.request("GET", path, headers={"X-Slicer-Token": self.slicer_token})
+            self.assertEqual(st_u2, 401, path)
 
         cookie = self.login_admin()
         st_idx1, _, raw_idx1 = self.request(
@@ -547,7 +559,7 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
             st_sf, _, raw_sf = self.request(
                 "GET",
                 f"/api/admin/slicer/jobs/{job_id}/files/{idx}",
-                headers={"X-Snapshot-Token": self.snapshot_token},
+                headers={"X-Slicer-Token": self.slicer_token},
             )
             self.assertEqual(st_sf, 200)
             self.assertEqual(raw_sf, expected_bytes)
@@ -574,7 +586,7 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
             "POST",
             f"/api/admin/slicer/jobs/{job_id}/result",
             body=body_res,
-            headers={"Content-Type": ct_res, "X-Snapshot-Token": self.snapshot_token},
+            headers={"Content-Type": ct_res, "X-Slicer-Token": self.slicer_token},
         )
         self.assertEqual(st_res, 200, raw_res)
         u_job = json.loads(raw_res)["job"]
@@ -589,15 +601,21 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
         for fp in upload_files:
             self.assertEqual(stat.S_IMODE(os.stat(fp).st_mode), 0o600)
 
-        # Age job > 7 days and verify purge_old_uploads removes ALL 3 files & resets extra_files_json
+        # Active (queued) jobs are NEVER purged even if created > 7 days ago
         old_iso = format_iso(utc_now() - timedelta(days=9))
         conn = self.httpd.db._connect()
         conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (old_iso, job_id))
+        self.assertEqual(self.httpd.db.purge_old_uploads(max_age_days=7), 0)
+        self.assertEqual(len(list((self.data_dir / "uploads").iterdir())), 3)
+
+        # Once archived and aged > 7 days, purge_old_uploads removes ALL 3 files & resets extra_files_json
+        self.httpd.db.update_job_status(job_id, "cancelled")
+        conn.execute("UPDATE jobs SET completed_at = ?, updated_at = ? WHERE id = ?", (old_iso, old_iso, job_id))
         removed = self.httpd.db.purge_old_uploads(max_age_days=7)
         self.assertEqual(removed, 3)
         self.assertEqual(list((self.data_dir / "uploads").iterdir()), [])
-        state = self.httpd.db.get_public_state()
-        purged_job = next(j for j in state["jobs"]["queued_fdm"] if j["id"] == job_id)
+        admin_hist = self.httpd.db.get_admin_history(status="cancelled")
+        purged_job = next(j for j in admin_hist["jobs"] if j["id"] == job_id)
         self.assertEqual(purged_job["file_count"], 0)
         self.assertEqual(purged_job["files"], [])
         self.assertFalse(purged_job["has_file"])
@@ -781,7 +799,7 @@ class DualColorTimingAndMultiStlTests(unittest.TestCase):
 
         # Slicer pending endpoint returns per-file copies
         st_pend, _, raw_pend = self.request(
-            "GET", "/api/admin/slicer/pending", headers={"X-Snapshot-Token": self.snapshot_token}
+            "GET", "/api/admin/slicer/pending", headers={"X-Slicer-Token": self.slicer_token}
         )
         self.assertEqual(st_pend, 200)
         pend_map = {j["id"]: j for j in json.loads(raw_pend)["jobs"]}

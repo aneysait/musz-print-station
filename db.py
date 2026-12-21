@@ -113,10 +113,21 @@ DEFAULT_PRINTERS: list[dict[str, Any]] = [
 DEFAULT_SETTINGS: dict[str, Any] = {
     "intake_open": True,
     "require_station_code": False,
-    "station_code": "4829",
+    "station_code": "",
     "announcement": "",
     "daytime_cap_hours": 3,
 }
+
+
+def bucket_for_minutes(minutes: int, daytime_cap_minutes: int) -> str:
+    """Classify print duration against the station daytime cap."""
+    if minutes > daytime_cap_minutes:
+        return "overnight"
+    if minutes <= 60:
+        return "<1h"
+    if minutes <= 180:
+        return "1-3h"
+    return "3-6h"
 
 PUBLIC_SETTING_KEYS = (
     "intake_open",
@@ -414,6 +425,13 @@ class PrintStationDB:
                             ),
                         )
                     for k, v in DEFAULT_SETTINGS.items():
+                        if k == "station_code":
+                            rand_code = f"{secrets.randbelow(9000) + 1000:04d}"
+                            conn.execute(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES ('station_code', ?)",
+                                (json.dumps(rand_code),),
+                            )
+                            continue
                         conn.execute(
                             "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                             (k, json.dumps(v)),
@@ -430,6 +448,17 @@ class PrintStationDB:
                     "INSERT OR IGNORE INTO counters (name, value) VALUES ('batch', 0)"
                 )
                 for k, v in DEFAULT_SETTINGS.items():
+                    if k == "station_code":
+                        existing_sc = conn.execute(
+                            "SELECT value FROM settings WHERE key = 'station_code'"
+                        ).fetchone()
+                        if existing_sc is None:
+                            rand_code = f"{secrets.randbelow(9000) + 1000:04d}"
+                            conn.execute(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES ('station_code', ?)",
+                                (json.dumps(rand_code),),
+                            )
+                        continue
                     conn.execute(
                         "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                         (k, json.dumps(v)),
@@ -484,6 +513,8 @@ class PrintStationDB:
                     conn.execute("ALTER TABLE printers ADD COLUMN telemetry_updated_at TEXT")
                 if "snapshot_updated_at" not in printer_cols:
                     conn.execute("ALTER TABLE printers ADD COLUMN snapshot_updated_at TEXT")
+                if "snapshot_hidden" not in printer_cols:
+                    conn.execute("ALTER TABLE printers ADD COLUMN snapshot_hidden INTEGER NOT NULL DEFAULT 0")
                 if "plate_cleared_at" not in printer_cols:
                     conn.execute("ALTER TABLE printers ADD COLUMN plate_cleared_at TEXT")
                 conn.execute("COMMIT")
@@ -651,7 +682,7 @@ class PrintStationDB:
             })
         return cleaned
 
-    def _serialize_job(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _serialize_job(self, row: sqlite3.Row, *, public: bool = False) -> dict[str, Any]:
         keys = set(row.keys())
         raw_path = row["file_path"]
         has_file = bool(raw_path and os.path.isfile(raw_path))
@@ -720,12 +751,11 @@ class PrintStationDB:
                 preflight = json.loads(raw_pf)
             except Exception:
                 preflight = None
-        return {
+        payload: dict[str, Any] = {
             "id": row["id"],
             "code": row["code"],
             "track": row["track"],
             "maker_name": row["maker_name"],
-            "contact": row["contact"],
             "part_name": row["part_name"],
             "material": row["material"],
             "color_mode": color_mode,
@@ -751,7 +781,6 @@ class PrintStationDB:
             "status": "assigned" if job_is_assigned(row) else row["status"],
             "printer_id": row["printer_id"],
             "batch_id": row["batch_id"],
-            "notes": row["notes"],
             "queue_notice": row["queue_notice"] if row["status"] == "queued" else None,
             "public_hidden": bool(row["public_hidden"]) if "public_hidden" in keys else False,
             "non_hardware": bool(row["non_hardware"]) if "non_hardware" in keys else False,
@@ -761,6 +790,10 @@ class PrintStationDB:
             "ends_at": row["ends_at"],
             "completed_at": row["completed_at"],
         }
+        if not public:
+            payload["contact"] = row["contact"]
+            payload["notes"] = row["notes"]
+        return payload
 
     def _serialize_batch(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, include_hidden: bool = True
@@ -813,8 +846,8 @@ class PrintStationDB:
         if include_secret:
             return {
                 "intake_open": bool(raw.get("intake_open", True)),
-                "require_station_code": bool(raw.get("require_station_code", True)),
-                "station_code": str(raw.get("station_code", "4829")),
+                "require_station_code": bool(raw.get("require_station_code", False)),
+                "station_code": str(raw.get("station_code", "")),
                 "announcement": str(raw.get("announcement", "")),
                 "daytime_cap_hours": int(raw.get("daytime_cap_hours", 3)),
             }
@@ -863,6 +896,18 @@ class PrintStationDB:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if cleaned.get("require_station_code") is True and "station_code" not in cleaned:
+                    cur_sc = conn.execute(
+                        "SELECT value FROM settings WHERE key = 'station_code'"
+                    ).fetchone()
+                    existing_code = ""
+                    if cur_sc is not None:
+                        try:
+                            existing_code = str(json.loads(cur_sc["value"])).strip()
+                        except Exception:
+                            existing_code = str(cur_sc["value"]).strip()
+                    if not existing_code:
+                        raise DBError("Set a non-empty station_code before enabling station-code protection.", 400)
                 for key, value in cleaned.items():
                     conn.execute(
                         "INSERT INTO settings (key, value) VALUES (?, ?) "
@@ -959,6 +1004,77 @@ class PrintStationDB:
         return False
 
     @staticmethod
+    def _is_cleared_idle_bed(
+        status: Any, plate_cleared_at: Any, tel: Any
+    ) -> bool:
+        if status != "free" or not plate_cleared_at:
+            return False
+        if isinstance(tel, dict):
+            gcode_state = str(tel.get("gcode_state") or "").strip().upper()
+            if gcode_state in ("RUNNING", "PREPARE", "PAUSE"):
+                return False
+            fl_status = str(tel.get("printer_status") or "").strip().lower()
+            if fl_status == "printing":
+                return False
+        return True
+
+    def _is_printer_bed_hidden(
+        self, printer_id: str, conn: sqlite3.Connection | None = None
+    ) -> bool:
+        db_conn = conn or self._connect()
+        printer_row = db_conn.execute(
+            "SELECT id, status, plate_cleared_at, active_job_id, active_batch_id, telemetry_json "
+            "FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        if printer_row is None:
+            return False
+        hidden_ids, hidden_codes = self._hidden_job_refs(db_conn)
+        if not hidden_ids and not hidden_codes:
+            return False
+        if printer_row["active_job_id"] in hidden_ids:
+            return True
+        active_batch_id = printer_row["active_batch_id"]
+        if active_batch_id is not None:
+            batch_hidden = db_conn.execute(
+                "SELECT 1 FROM jobs WHERE batch_id = ? AND COALESCE(public_hidden, 0) != 0 LIMIT 1",
+                (active_batch_id,),
+            ).fetchone()
+            if batch_hidden is not None:
+                return True
+        linked_hidden = db_conn.execute(
+            "SELECT 1 FROM jobs WHERE printer_id = ? AND COALESCE(public_hidden, 0) != 0 "
+            "AND status IN ('queued', 'printing', 'washing', 'curing') LIMIT 1",
+            (printer_id,),
+        ).fetchone()
+        if linked_hidden is not None:
+            return True
+        raw_tel = printer_row["telemetry_json"]
+        if raw_tel and hidden_codes:
+            try:
+                tel = json.loads(raw_tel)
+            except Exception:
+                tel = None
+            tel_codes = set(self._extract_telemetry_job_codes_ordered(tel))
+            if tel_codes and (tel_codes & hidden_codes):
+                return not self._is_cleared_idle_bed(
+                    printer_row["status"], printer_row["plate_cleared_at"], tel
+                )
+        return False
+
+    def is_printer_snapshot_hidden_from_public(
+        self, printer_id: str, conn: sqlite3.Connection | None = None
+    ) -> bool:
+        db_conn = conn or self._connect()
+        if self._is_printer_bed_hidden(printer_id, conn=db_conn):
+            return True
+        row = db_conn.execute(
+            "SELECT COALESCE(snapshot_hidden, 0) AS snapshot_hidden FROM printers WHERE id = ?",
+            (printer_id,),
+        ).fetchone()
+        return bool(row and int(row["snapshot_hidden"]) != 0)
+
+    @staticmethod
     def _mask_printer_if_hidden(
         printer: dict[str, Any],
         hidden_ids: set[int],
@@ -966,6 +1082,7 @@ class PrintStationDB:
         hidden_batch_ids: set[int],
         partial_batch_labels: dict[int, str] | None = None,
         hidden_printer_ids: set[str] | None = None,
+        hidden_snapshot_printer_ids: set[str] | None = None,
         *,
         admin_viewer: bool = False,
     ) -> dict[str, Any]:
@@ -981,7 +1098,17 @@ class PrintStationDB:
         )
         tel_hidden = bool(tel_codes and (tel_codes & hidden_codes))
         printer_job_hidden = bool(hidden_printer_ids and printer.get("id") in hidden_printer_ids)
-        if not (active_job_hidden or active_batch_hidden or tel_hidden or partial_label or printer_job_hidden):
+        snapshot_sticky_hidden = bool(
+            hidden_snapshot_printer_ids and printer.get("id") in hidden_snapshot_printer_ids
+        )
+        if not (
+            active_job_hidden
+            or active_batch_hidden
+            or tel_hidden
+            or partial_label
+            or printer_job_hidden
+            or snapshot_sticky_hidden
+        ):
             return printer
         masked = dict(printer)
         if active_job_hidden:
@@ -999,25 +1126,38 @@ class PrintStationDB:
             # main board with an explicit badge so they know public visitors remain masked.
             masked["hidden_from_public"] = True
             return masked
-        # Any hidden job on the printer (single, full batch, partial batch, or telemetry)
-        # masks live camera snapshot, build-plate preview, and identifying telemetry.
-        masked["print_preview"] = None
-        masked["has_snapshot"] = False
-        masked["snapshot_updated_at"] = None
-        masked["snapshot_kind"] = None
-        if isinstance(tel, dict):
-            tel_copy = dict(tel)
-            tel_copy.pop("subtask_name", None)
-            tel_copy.pop("subtask_id", None)
-            tel_copy.pop("part_names", None)
-            tel_copy.pop("print_guid", None)
-            tel_copy.pop("job_codes", None)
-            tel_copy["job_code"] = None
-            masked["telemetry"] = tel_copy
+        # Any active/uncleared hidden job or sticky hidden snapshot masks camera snapshot.
+        cleared_idle_bed = PrintStationDB._is_cleared_idle_bed(
+            printer.get("status"), printer.get("plate_cleared_at"), tel
+        )
+        hide_snapshot = (
+            active_job_hidden
+            or active_batch_hidden
+            or partial_label
+            or printer_job_hidden
+            or snapshot_sticky_hidden
+            or (tel_hidden and not cleared_idle_bed)
+        )
+        if hide_snapshot:
+            masked["has_snapshot"] = False
+            masked["snapshot_updated_at"] = None
+            masked["snapshot_kind"] = None
+        if active_job_hidden or active_batch_hidden or tel_hidden or partial_label or printer_job_hidden:
+            masked["print_preview"] = None
+            if isinstance(tel, dict):
+                tel_copy = dict(tel)
+                tel_copy.pop("subtask_name", None)
+                tel_copy.pop("subtask_id", None)
+                tel_copy.pop("part_names", None)
+                tel_copy.pop("print_guid", None)
+                tel_copy.pop("job_codes", None)
+                tel_copy["job_code"] = None
+                masked["telemetry"] = tel_copy
         return masked
 
     def _build_state(self, *, include_hidden: bool, admin_viewer: bool = False) -> dict[str, Any]:
         conn = self._connect()
+        is_public = not include_hidden
         hidden_sql = "" if include_hidden else " AND COALESCE(public_hidden, 0) = 0"
         hidden_ids, hidden_codes = (
             (set(), set()) if include_hidden else self._hidden_job_refs(conn)
@@ -1029,7 +1169,7 @@ class PrintStationDB:
             ).fetchall()
         ]
         active_jobs = [
-            self._serialize_job(r)
+            self._serialize_job(r, public=is_public)
             for r in conn.execute(
                 "SELECT * FROM jobs WHERE ("
                 "status IN ('printing', 'washing', 'curing') "
@@ -1039,21 +1179,21 @@ class PrintStationDB:
             ).fetchall()
         ]
         queued_fdm = [
-            self._serialize_job(r)
+            self._serialize_job(r, public=is_public)
             for r in conn.execute(
                 f"SELECT * FROM jobs WHERE track = 'fdm' AND status = 'queued' AND printer_id IS NULL{hidden_sql} "
                 "ORDER BY created_at ASC, id ASC"
             ).fetchall()
         ]
         queued_sla = [
-            self._serialize_job(r)
+            self._serialize_job(r, public=is_public)
             for r in conn.execute(
                 f"SELECT * FROM jobs WHERE track = 'sla' AND status = 'queued' AND printer_id IS NULL{hidden_sql} "
                 "ORDER BY created_at ASC, id ASC"
             ).fetchall()
         ]
         ready_jobs = [
-            self._serialize_job(r)
+            self._serialize_job(r, public=is_public)
             for r in conn.execute(
                 f"SELECT * FROM jobs WHERE status = 'ready'{hidden_sql} "
                 "ORDER BY updated_at DESC, id DESC"
@@ -1092,8 +1232,21 @@ class PrintStationDB:
                 ).fetchall()
                 if r["printer_id"]
             }
+        hidden_snapshot_printer_ids: set[str] = set()
+        if not include_hidden:
+            hidden_snapshot_printer_ids = {
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM printers WHERE COALESCE(snapshot_hidden, 0) != 0"
+                ).fetchall()
+            }
         if not include_hidden and (
-            hidden_ids or hidden_codes or hidden_batch_ids or partial_batch_labels or hidden_printer_ids
+            hidden_ids
+            or hidden_codes
+            or hidden_batch_ids
+            or partial_batch_labels
+            or hidden_printer_ids
+            or hidden_snapshot_printer_ids
         ):
             printers = [
                 self._mask_printer_if_hidden(
@@ -1103,6 +1256,7 @@ class PrintStationDB:
                     hidden_batch_ids,
                     partial_batch_labels,
                     hidden_printer_ids,
+                    hidden_snapshot_printer_ids,
                     admin_viewer=admin_viewer,
                 )
                 for p in printers
@@ -1660,13 +1814,16 @@ class PrintStationDB:
     ) -> str | None:
         conn = self._connect()
         row = conn.execute(
-            "SELECT preview_path, COALESCE(public_hidden, 0) AS public_hidden FROM jobs WHERE id = ?",
+            "SELECT preview_path, status, COALESCE(public_hidden, 0) AS public_hidden FROM jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if row is None or not row["preview_path"]:
             return None
-        if not include_hidden and int(row["public_hidden"]) != 0:
-            return None
+        if not include_hidden:
+            if int(row["public_hidden"]) != 0:
+                return None
+            if row["status"] in ("picked_up", "cancelled", "failed"):
+                return None
         return str(row["preview_path"])
 
     def get_job_stl_info(
@@ -1681,14 +1838,17 @@ class PrintStationDB:
             return None
         conn = self._connect()
         row = conn.execute(
-            "SELECT id, code, file_name, file_path, secondary_file_name, secondary_file_path, "
+            "SELECT id, code, status, file_name, file_path, secondary_file_name, secondary_file_path, "
             "extra_files_json, COALESCE(public_hidden, 0) AS public_hidden FROM jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if row is None:
             return None
-        if not include_hidden and int(row["public_hidden"]) != 0:
-            return None
+        if not include_hidden:
+            if int(row["public_hidden"]) != 0:
+                return None
+            if row["status"] in ("picked_up", "cancelled", "failed"):
+                return None
         if secondary:
             fp = row["secondary_file_path"]
             fn = row["secondary_file_name"]
@@ -1740,10 +1900,25 @@ class PrintStationDB:
         except Exception:
             return {}
 
+    def is_job_slicer_eligible(self, job_id: int) -> bool:
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT track, status, COALESCE(non_hardware, 0) AS non_hardware FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        return (
+            row["track"] == "fdm"
+            and row["status"] == "queued"
+            and int(row["non_hardware"]) == 0
+        )
+
     def get_slicer_pending_jobs(self) -> list[dict[str, Any]]:
         conn = self._connect()
         rows = conn.execute(
             "SELECT * FROM jobs WHERE status = 'queued' AND track = 'fdm' "
+            "AND COALESCE(non_hardware, 0) = 0 "
             "ORDER BY created_at ASC, id ASC"
         ).fetchall()
         pending: list[dict[str, Any]] = []
@@ -1883,9 +2058,9 @@ class PrintStationDB:
 
                 new_time_bucket = row["time_bucket"]
                 if daytime_cap_minutes is not None and isinstance(final_est, int):
+                    new_time_bucket = bucket_for_minutes(final_est, daytime_cap_minutes)
                     if final_est > daytime_cap_minutes:
                         merged_pf["auto_overnight"] = True
-                        new_time_bucket = "overnight"
                         warns = list(merged_pf.get("warnings") or [])
                         if not any("daytime cap" in w.lower() for w in warns if isinstance(w, str)):
                             hrs = final_est // 60
@@ -1896,7 +2071,6 @@ class PrintStationDB:
                             merged_pf["warnings"] = warns
                     else:
                         merged_pf["auto_overnight"] = False
-                        new_time_bucket = "<1h" if final_est <= 60 else "1-3h"
                         merged_pf["warnings"] = [
                             w for w in (merged_pf.get("warnings") or [])
                             if isinstance(w, str) and "daytime cap" not in w.lower()
@@ -1984,6 +2158,11 @@ class PrintStationDB:
                 if job["status"] in ("picked_up", "cancelled"):
                     raise DBError(
                         f"Cannot start job in terminal status '{job['status']}'.", 409
+                    )
+                if "non_hardware" in job.keys() and int(job["non_hardware"] or 0) != 0:
+                    raise DBError(
+                        "Move this set-aside item back to Hardware before assigning a printer.",
+                        409,
                     )
 
                 printer = conn.execute(
@@ -2106,7 +2285,9 @@ class PrintStationDB:
                 running = self._bambu_job_is_active(printer, job["code"], now)
             else:
                 telemetry = self._active_formlabs_run(printer, now)
-                running = bambu_job_code(str(telemetry.get("subtask_name") or "")) == job["code"]
+                running = str(job["code"]).strip().upper() in set(
+                    self._extract_telemetry_job_codes_ordered(telemetry)
+                )
             if running:
                 raise DBError("This print is active. Wait for it to finish.", 409)
 
@@ -2230,14 +2411,16 @@ class PrintStationDB:
                         if printer_status == "done_clear_bed" or (
                             not should_clear and status in ("ready", "failed")
                         ):
+                            is_hidden_job = "public_hidden" in job.keys() and int(job["public_hidden"] or 0) != 0
                             conn.execute(
                                 """
                                 UPDATE printers
                                 SET status = 'done_clear_bed', active_job_id = NULL, active_batch_id = NULL,
+                                    active_maker = CASE WHEN ? THEN NULL ELSE active_maker END,
                                     ends_at = NULL
                                 WHERE id = ?
                                 """,
-                                (linked_printer_id,),
+                                (1 if is_hidden_job else 0, linked_printer_id),
                             )
                         else:
                             conn.execute(
@@ -2294,13 +2477,18 @@ class PrintStationDB:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute(
-                    "SELECT id FROM jobs WHERE id = ?", (job_id,)
+                    "SELECT id, printer_id FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
                 if existing is None:
                     raise DBError(f"Job {job_id} not found.", 404)
                 set_sql = ", ".join(f"{col} = ?" for col, _ in updates) + ", updated_at = ?"
                 params = [val for _, val in updates] + [now, job_id]
                 conn.execute(f"UPDATE jobs SET {set_sql} WHERE id = ?", params)
+                if public_hidden is True and existing["printer_id"]:
+                    conn.execute(
+                        "UPDATE printers SET snapshot_hidden = 1 WHERE id = ?",
+                        (existing["printer_id"],),
+                    )
                 updated_job = conn.execute(
                     "SELECT * FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
@@ -2336,7 +2524,8 @@ class PrintStationDB:
                 seen.add(raw_id)
                 dedup_ids.append(raw_id)
 
-        now = format_iso(utc_now())
+        now_dt = utc_now()
+        now = format_iso(now_dt)
 
         with self._write_lock:
             conn = self._connect()
@@ -2354,6 +2543,11 @@ class PrintStationDB:
                 if printer["status"] in ("printing", "washing", "curing", "maintenance"):
                     raise DBError(
                         f"Printer '{printer['name']}' is currently '{printer['status']}'.",
+                        409,
+                    )
+                if self._active_formlabs_run(printer, now_dt):
+                    raise DBError(
+                        f"Printer '{printer['name']}' reports an active Formlabs print. Wait for it to finish.",
                         409,
                     )
 
@@ -2378,6 +2572,11 @@ class PrintStationDB:
                         )
                     if job_is_assigned(j) or j["batch_id"] is not None:
                         raise DBError(f"Job {j['code']} is already assigned.", 409)
+                    if "non_hardware" in j.keys() and int(j["non_hardware"] or 0) != 0:
+                        raise DBError(
+                            f"Move set-aside job {j['code']} back to Hardware before batching.",
+                            409,
+                        )
 
                 minutes = est_minutes
                 if minutes is None:
@@ -2388,7 +2587,11 @@ class PrintStationDB:
                 if isinstance(minutes, bool) or not isinstance(minutes, int) or not (1 <= minutes <= 4320):
                     raise DBError("est_minutes must be an integer between 1 and 4320.", 400)
 
-                resin_clean = resin.strip()[:60] or printer["material"] or "Grey V5"
+                raw_resin = resin.strip()[:60]
+                loaded_resin = str(printer["material"] or "").strip()[:60]
+                specific_resin = raw_resin if (raw_resin and raw_resin.lower() != "any") else ""
+                resin_clean = specific_resin or loaded_resin or "Grey V5"
+                next_printer_material = loaded_resin or specific_resin or resin_clean
 
                 seq = self._next_counter(conn, "batch")
                 batch_code = f"BATCH-{seq:02d}"
@@ -2427,7 +2630,7 @@ class PrintStationDB:
                         ends_at = NULL
                     WHERE id = ?
                     """,
-                    (resin_clean, batch_id, active_label, printer_id),
+                    (next_printer_material, batch_id, active_label, printer_id),
                 )
 
                 batch_row = conn.execute(
@@ -2499,7 +2702,10 @@ class PrintStationDB:
                     "SELECT * FROM printers WHERE active_batch_id = ?", (batch_id,)
                 ).fetchone()
                 linked_printer_id = linked_printer["id"] if linked_printer else None
-                if manual_completion and linked_printer and self._active_formlabs_run(linked_printer, now_dt):
+                releases_printer = bool(
+                    manual_completion or requeue or status in ("ready", "completed", "failed") or free_printer
+                )
+                if releases_printer and linked_printer and self._active_formlabs_run(linked_printer, now_dt):
                     raise DBError("The printer reports an active print. Wait for it to finish.", 409)
                 confirm_start = pending_minutes is not None and status == "printing"
                 if confirm_start and (
@@ -2777,6 +2983,17 @@ class PrintStationDB:
                                 "This printer has an active print. Wait for the print to stop before you set the status to Free.",
                                 409,
                             )
+                        if self._active_formlabs_run(printer, now_dt):
+                            raise DBError(
+                                "This printer reports an active Formlabs print. Wait for it to finish before setting the status to Free.",
+                                409,
+                            )
+                        if printer["active_job_id"] is not None or printer["active_batch_id"] is not None:
+                            if not printer_has_assignment(printer):
+                                raise DBError(
+                                    "Resolve, complete, or re-queue the linked job or batch before setting the printer to Free.",
+                                    409,
+                                )
                     fields["status"] = st
                     if st != printer["status"]:
                         fields["plate_cleared_at"] = None
@@ -2920,9 +3137,10 @@ class PrintStationDB:
                 ).fetchone()
                 if row is None:
                     raise DBError(f"Unknown printer_id '{printer_id}'.", 404)
+                hidden_flag = 1 if self._is_printer_bed_hidden(printer_id, conn=conn) else 0
                 conn.execute(
-                    "UPDATE printers SET snapshot_updated_at = ? WHERE id = ?",
-                    (ts_iso, printer_id),
+                    "UPDATE printers SET snapshot_updated_at = ?, snapshot_hidden = ? WHERE id = ?",
+                    (ts_iso, hidden_flag, printer_id),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -2936,7 +3154,7 @@ class PrintStationDB:
             return None
         if not self.printer_exists(printer_id):
             return None
-        if not include_hidden and self.is_printer_hidden_from_public(printer_id):
+        if not include_hidden and self.is_printer_snapshot_hidden_from_public(printer_id):
             return None
         candidate = (self.snapshots_dir / f"{printer_id}.jpg").resolve()
         snapshots_root = self.snapshots_dir.resolve()
@@ -3043,6 +3261,24 @@ class PrintStationDB:
     # 7-Day Upload Auto-Purge (keeps job rows intact)
     # ------------------------------------------------------------------
 
+    def _remove_preview_meshes_for_path(self, real_upload_path: str) -> int:
+        preview_dir = self.data_dir / "preview_meshes"
+        if not preview_dir.is_dir():
+            return 0
+        prefix = hashlib.sha256(real_upload_path.encode("utf-8")).hexdigest()[:12] + "_"
+        removed = 0
+        try:
+            for entry in os.scandir(preview_dir):
+                if entry.is_file() and entry.name.startswith(prefix):
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
+
     def purge_old_uploads(self, max_age_days: int = 7) -> int:
         cutoff_dt = utc_now() - timedelta(days=max_age_days)
         cutoff_iso = format_iso(cutoff_dt)
@@ -3050,41 +3286,94 @@ class PrintStationDB:
         uploads_real = os.path.realpath(self.uploads_dir)
         removed_count = 0
 
+        def _try_unlink(fpath: str) -> tuple[bool, bool]:
+            """Return (cleared_safe, deleted_from_disk)."""
+            real_f = os.path.realpath(fpath)
+            try:
+                if os.path.commonpath([uploads_real, real_f]) != uploads_real:
+                    return True, False
+            except ValueError:
+                return True, False
+            if not os.path.isfile(real_f):
+                self._remove_preview_meshes_for_path(real_f)
+                return True, False
+            try:
+                os.unlink(real_f)
+                self._remove_preview_meshes_for_path(real_f)
+                return True, True
+            except OSError:
+                return False, False
+
         with self._write_lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = conn.execute(
                     "SELECT id, file_path, secondary_file_path, sliced_file_path, preview_path, extra_files_json FROM jobs "
-                    "WHERE (file_path IS NOT NULL "
+                    "WHERE status IN ('picked_up', 'cancelled', 'failed') "
+                    "AND (file_path IS NOT NULL "
                     "OR (secondary_file_path IS NOT NULL AND secondary_file_path != '') "
                     "OR (sliced_file_path IS NOT NULL AND sliced_file_path != '') "
                     "OR preview_path IS NOT NULL "
                     "OR (extra_files_json IS NOT NULL AND extra_files_json != '' AND extra_files_json != '[]')) "
-                    "AND created_at < ?",
+                    "AND COALESCE(completed_at, updated_at, created_at) < ?",
                     (cutoff_iso,),
                 ).fetchall()
                 for row in rows:
-                    paths_to_purge: list[str] = []
-                    for col in ("file_path", "secondary_file_path", "sliced_file_path", "preview_path"):
-                        if row[col]:
-                            paths_to_purge.append(str(row[col]))
+                    next_file_path = row["file_path"]
+                    if next_file_path:
+                        cleared, deleted = _try_unlink(str(next_file_path))
+                        if deleted:
+                            removed_count += 1
+                        if cleared:
+                            next_file_path = None
+
+                    next_sec_path = row["secondary_file_path"] or ""
+                    if next_sec_path:
+                        cleared, deleted = _try_unlink(str(next_sec_path))
+                        if deleted:
+                            removed_count += 1
+                        if cleared:
+                            next_sec_path = ""
+
+                    next_sliced_path = row["sliced_file_path"] or ""
+                    if next_sliced_path:
+                        cleared, deleted = _try_unlink(str(next_sliced_path))
+                        if deleted:
+                            removed_count += 1
+                        if cleared:
+                            next_sliced_path = ""
+
+                    next_prev_path = row["preview_path"]
+                    if next_prev_path:
+                        cleared, deleted = _try_unlink(str(next_prev_path))
+                        if deleted:
+                            removed_count += 1
+                        if cleared:
+                            next_prev_path = None
+
+                    remaining_extras: list[dict[str, Any]] = []
                     for entry in self._parse_extra_files(row["extra_files_json"]):
-                        if entry.get("file_path"):
-                            paths_to_purge.append(str(entry["file_path"]))
-                    for fpath in paths_to_purge:
-                        real_f = os.path.realpath(fpath)
-                        try:
-                            if os.path.commonpath([uploads_real, real_f]) == uploads_real:
-                                if os.path.isfile(real_f):
-                                    os.unlink(real_f)
-                                    removed_count += 1
-                        except (OSError, ValueError):
-                            pass
+                        ep = entry.get("file_path")
+                        if not ep:
+                            continue
+                        cleared, deleted = _try_unlink(str(ep))
+                        if deleted:
+                            removed_count += 1
+                        if not cleared:
+                            remaining_extras.append(entry)
+
                     conn.execute(
-                        "UPDATE jobs SET file_path = NULL, secondary_file_path = '', "
-                        "sliced_file_path = '', preview_path = NULL, extra_files_json = '[]' WHERE id = ?",
-                        (row["id"],),
+                        "UPDATE jobs SET file_path = ?, secondary_file_path = ?, "
+                        "sliced_file_path = ?, preview_path = ?, extra_files_json = ? WHERE id = ?",
+                        (
+                            next_file_path,
+                            next_sec_path,
+                            next_sliced_path,
+                            next_prev_path,
+                            json.dumps(remaining_extras, ensure_ascii=False),
+                            row["id"],
+                        ),
                     )
 
                 referenced: set[str] = set()
@@ -3118,10 +3407,26 @@ class PrintStationDB:
                 try:
                     if entry.stat().st_mtime < cutoff_ts:
                         os.unlink(real_entry)
+                        self._remove_preview_meshes_for_path(real_entry)
                         removed_count += 1
                 except OSError:
                     pass
         except OSError:
             pass
+
+        # Clean stale preview mesh caches older than max_age_days.
+        preview_dir = self.data_dir / "preview_meshes"
+        if preview_dir.is_dir():
+            try:
+                for entry in os.scandir(preview_dir):
+                    if not entry.is_file():
+                        continue
+                    try:
+                        if entry.stat().st_mtime < cutoff_ts:
+                            os.unlink(entry.path)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
 
         return removed_count
